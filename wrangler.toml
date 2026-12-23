@@ -1,8 +1,8 @@
-name = "keno-monitor-public"
+name = "keno-monitor"
 main = "worker.js"
 compatibility_date = "2026-12-22"
 workers_dev = true
 
 [[kv_namespaces]]
 binding = "KV"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "ad2b665d4f66438fa579aca6fb338637"

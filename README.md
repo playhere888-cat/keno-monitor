@@ -20,7 +20,7 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
 每管道測試通知（30 秒限一次）、派送失敗只記該管道狀態、他人設定隔離。
 無下注連結、不代下單；18+ 警語與著作財產權常駐。
 
-## 已完成（2026-12-23，程式完成、未部署）
+## 已完成（2026-12-23，程式完成；repo 已建、檔案已推、KV keno-public 已建並填入 wrangler.toml，Worker 名 keno-monitor）
 - worker.js 單檔：公開頁（即時監控／我的通知兩分頁）、/api/state、
   /api/me 建立/讀取/儲存/刪除/測試、collector 逐人派送、TG webhook。
 - tests/test_worker.mjs 全過：個人 CRUD、遮罩不回明文、門檻比對、去重、
@@ -31,13 +31,10 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
   GitHub App 不能建 repo。以下使用者步驟不可省。
 
 ## 部署（還差使用者這幾步，其餘大拇哥做）
-1. 建 GitHub public repo（建議名 keno-monitor-public）——建好告訴大拇哥，
+1. 建 GitHub public repo（實際 repo 名 keno-monitor）——建好告訴大拇哥，
    由大拇哥推本資料夾（worker.js、wrangler.toml、README、tests）。
-2. Cloudflare 後台 Workers & Pages → Create → 連該 repo（Workers Builds），
-   root directory 用 repo 根目錄。
-3. Cloudflare 後台建 KV namespace（名稱 keno-public），把 namespace id
-   告訴大拇哥（id 不是密鑰）填回 wrangler.toml 再推，自動重新部署；
-   Worker 設定綁定 KV（binding 名稱 KV）。
+2. ✅ Cloudflare Workers Builds 專案 `keno-monitor` 已連 repo（首次部署因 KV id 佔位失敗，預期）。
+3. ✅ KV namespace `keno-public` 已建，id 已填回 wrangler.toml（binding 名稱 KV）並推送，自動重新部署。
 4. Worker Secrets（後台填，不進聊天）：COLLECTOR_TOKEN 必填——自訂一組
    長隨機字串，並用安全頁交給大拇哥存本機 notify_secrets.env
    （PUBLIC_COLLECTOR_TOKEN）；TG_BOT_TOKEN／TG_WEBHOOK_SECRET／
