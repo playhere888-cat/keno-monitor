@@ -9,7 +9,7 @@
 monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7KB)
   → Worker POST /api/collector/state（Bearer COLLECTOR_TOKEN）
   → KV 存狀態 → GET / 公開即時監控（16 種大小單雙、手機版面）
-  → 逐個人訂閱者比對（門檻下限連7、預設連7、模式/16種篩選/策略開關、
+  → 逐個人訂閱者比對（門檻 3–12、預設連7、模式/16種篩選/策略開關、
     延續每期或只首次、每日上限預設50、去重 watermark）
   → 各自管道：Discord 自己 webhook／LINE 自己 OA userId+token（200則/月額度）／
     Telegram 共用 bot 或自己 bot+chat／WhatsApp 自己號碼+CallMeBot（第三方不保證）
@@ -49,5 +49,66 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
 「複製我的個人連結」存好，換手機靠它找回；個人碼/連結不要傳給別人。
 
 ## 量體控制
-門檻下限連7、每日上限預設 50（可調 1–200）、同 IP 每日建個人設定上限 5、
+門檻 3–12、每日上限預設 50（可調 1–200）、同 IP 每日建個人設定上限 5、
 測試通知 30 秒一次、只存個人碼雜湊＋設定＋本人填的管道憑證。
+
+## 2026-12-23 22:37 更新：畫面改與空間版一致＋推送卡點
+- 使用者「網頁跟空間做的不一樣。要一樣的」：網頁版已改深色底、頁首說明＋
+  立即刷新、紅色 18+ 警語卡、四分頁（即時監控／統計／分析／通知設定）、
+  KPI 卡、5 遊戲最新期號、16 種 streak 排序清單＋卡片、統計（近300期分布/
+  最長連期）、分析（回測連5–9 反轉率）、通知設定最上方「我的通知」；
+  差別只留個人碼身分（不顯示擁有者摘要）。commit ea934ef、2a69e51 已推
+  GitHub 並實抓正式站部署生效；個人建立→刪除流程正式站實測 200。
+  統計當日/週/月切換、分析依期間/模擬下單等空間版進階圖表尚未移植。
+- 推送仍未接通：custom.keno-collector 連接器未註冊（安全頁未完成存入），
+  本機舊 PUBLIC_COLLECTOR_TOKEN 實測 collector 回 401（與 Cloudflare secret
+  不一致或 secret 未存）；push_state.py 已改走連接器 Bearer surrogate＋
+  User-Agent（無 UA 會被 Cloudflare 403/1010 擋）、預設正式站 URL，
+  hook keno-streak-gate 每 120 秒已含 push_state。使用者完成安全頁存入
+  與 Cloudflare 同一組 token 後，實測推送＋/api/state 16 種才算上線。
+- 2026-12-23 22:48 更新：安全頁已存入、custom.keno-collector 已註冊，
+  連接器文件/helper 已建（~/workspace/custom-connectors/custom.keno-collector/）。
+  直接推送與 hook dry-run 實測 surrogate 都有帶上（hook 環境可用），
+  但 Worker 仍回 401 unauthorized，/api/state streams 仍空——代表
+  Cloudflare COLLECTOR_TOKEN secret 未存或與安全頁那組不一致。
+  push_state 現在每次結果寫入 public/push.log。使用者把 Cloudflare 那邊
+  改成與安全頁同一組字串後，hook 120 秒內自動推送，再驗 16 種。
+  正式站 HTML 390px 四分頁逐一點擊無溢出已驗（本機渲染正式站 HTML）。
+- 2026-12-23 22:57 更新：使用者說舊憑證卡不行，改開 custom.keno-collector-v2
+  安全連結重存並已連接；push_state.py 與 helper 已改指向 v2（舊 v1 不再用，
+  文件在 ~/workspace/custom-connectors/custom.keno-collector-v2/）。22:55 直接
+  推送與 hook 下一輪（22:55:52）仍回 401、/api/state streams 仍空——
+  Worker auth 為 exact Bearer 比對，代表 Cloudflare COLLECTOR_TOKEN 仍未存、
+  未部署生效，或與 v2 安全頁字串不一致（注意前後空白）。待使用者確認
+  Cloudflare 那邊存的是 v2 同一組並已部署，hook 120 秒內自動再推驗證。
+
+## 2026-12-23 23:xx 更新：與空間版完全一致＋全站偵錯
+- 使用者「希望可以跟空間的模式一模壹樣」＋「另外偵測優化。Bug」：網頁版
+  對照空間版原始碼（cai-qiu-jian-ce-tong-zhi-zhan 四分頁）逐區塊補齊——
+  明亮/深色自動主題（同空間 CSS 變數）、頁首/警語卡/吸頂分頁、即時監控
+  （KPI、策略訊號卡、5 遊戲期號＋開獎倒數、streak 排行、監測卡摺疊含
+  篩選/遊戲卡/路單/通知紀錄/判定與來源）、統計（當日/一週/一個月切換、
+  比例條、各遊戲期數、streak 分布、16 種明細、覆蓋卡）、分析（回測依期間
+  一週–半年＋依期數快選 100–30,000、反轉率折線＋95%CI、方向別、分布與
+  比例、16 種個別；策略 KPI/賠率/打法/連3–9 表/資金曲線/方向別與個別；
+  模擬下單輸入/KPI/注額表/實際觸發/本金曲線）、通知設定（我的通知：
+  門檻 3–12 預設連7、接近警示、模式、策略連3–9＋打法、要通知的彩球、
+  彩球顯示／通知選擇、五管道含站內紀錄、清除憑證、測試限流、我的通知
+  紀錄、吸底儲存列）、頁尾六項警語＋健康檢查入口（偵測程式＋前端檢查＋
+  操作建議）。唯一保留差異：個人碼身分、每人串自己管道、不顯示擁有者
+  摘要/憑證；另保留每日上限/延續開關防洗版。回測自訂期數網頁版為
+  collector 預算快選檔位（不推原始大歷史）；判定與來源不放投注站連結。
+- collector slim() 擴充彙總：live（streams/today/coverage，約 19KB）與
+  analysis（窗口/期數回測、策略摘要陣列、模擬 episode 1 字元編碼，約
+  284KB）分拆 KV，訪客開統計/分析才載 analysis；gzip 傳輸約 66KB、
+  推送頻率 120 秒不變（KV 寫入約 720 次/日，免費額度內）。
+- 偵錯：tests/sweep.mjs 保留可重跑（合成彙總餵假 KV、外部管道 stub，
+  390＋1280 逐鍵實點四分頁/監測卡/統計分析切換/建立儲存測試限流連結
+  刪除/錯誤個人碼/健康檢查/空資料狀態，量溢出/破圖/按鍵名稱/console
+  錯誤/載入時間）；tests/test_worker.mjs 擴充門檻 3–12、策略手數、
+  inapp 紀錄、gzip collector、health、client 語法防回歸；
+  tests/test_slim.py 驗彙總形狀。sweep 抓到並修：PAGE 模板跳脫引號致
+  client 語法錯誤整頁空白、episode 編碼測試字串、mergeChannels 未送
+  inapp 誤關站內紀錄。
+- 推送 401 仍在（push.log 最後 2026-12-23 22:55 http_401）：COLLECTOR_TOKEN
+  兩邊不一致待使用者處理，UI 不依賴推送先行，本機以真實 state 渲染驗證。

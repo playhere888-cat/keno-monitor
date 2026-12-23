@@ -1,10 +1,13 @@
 import assert from "node:assert";
 import worker, { normalizeSettings, evaluateSubscriber, parseCommand,
   normalizePersonal, evaluatePersonal, mergeChannels, publicProfile,
-  channelConfigured } from "../worker.js";
+  channelConfigured, decodeEpisodes, simulateEpisodes } from "../worker.js";
+import { gzipSync } from "node:zlib";
 
 // ---- 第一階段 TG 訂閱（行為不變）----
-assert.equal(normalizeSettings({ threshold: 5 }).threshold, 7);
+assert.equal(normalizeSettings({ threshold: 5 }).threshold, 5); // 空間一致 3–12
+assert.equal(normalizeSettings({ threshold: 2 }).threshold, 3);
+assert.equal(normalizeSettings({}).threshold, 7); // 預設連7
 assert.equal(normalizeSettings({ threshold: 99 }).threshold, 12);
 assert.equal(normalizeSettings({}).dailyCap, 20);
 assert.equal(normalizeSettings({}).continueNotify, false);
@@ -24,18 +27,27 @@ assert.equal(hits.length, 0);
 hits = evaluateSubscriber({ threshold: 7 }, state, { oregon: "1", taiwan: "8" },
   new Set(["oregon.sum.size|連續一樣|2"]), 0);
 assert.equal(hits.length, 0);
-assert.equal(parseCommand("/threshold 5").type, "error");
+assert.equal(parseCommand("/threshold 2").type, "error");
+assert.deepEqual(parseCommand("/threshold 5"), { type: "set", patch: { threshold: 5 } });
 assert.deepEqual(parseCommand("/threshold 8"), { type: "set", patch: { threshold: 8 } });
 assert.equal(parseCommand("/start").type, "start");
 assert.equal(parseCommand("/stop").type, "stop");
 
 // ---- 個人版設定 ----
 assert.equal(normalizePersonal({}).threshold, 7);           // 預設連7
-assert.equal(normalizePersonal({ threshold: 3 }).threshold, 7); // 下限連7
+assert.equal(normalizePersonal({ threshold: 3 }).threshold, 3); // 空間一致下限連3
+assert.equal(normalizePersonal({ threshold: 99 }).threshold, 12);
+assert.equal(normalizePersonal({ threshold: 7, nearThreshold: 99 }).nearThreshold, 6);
+assert.equal(normalizePersonal({ strategyN: 99 }).strategyN, 9);
+assert.equal(normalizePersonal({ strategyVariant: "bogus" }).strategyVariant, "mart6");
 assert.equal(normalizePersonal({}).continueNotify, true);
 assert.deepEqual(normalizePersonal({ streams: ["oregon.sum.size", "bogus"] }).streams,
-  ["oregon.sum.size"]);                                      // 非法種別濾掉
+  ["oregon.sum.size"]);                                      // 舊 streams 轉 streamModes
+assert.equal(normalizePersonal({ streams: ["oregon.sum.size"] })
+  .streamModes["taiwan.sum.size"], "display");
 assert.equal(normalizePersonal({ streams: null }).streams, null);
+assert.equal(normalizePersonal({ streamModes: { "oregon.sum.size": "off" } })
+  .streams.includes("oregon.sum.size"), false);
 
 // 門檻比對：連7達門檻、延續每期、去重、篩選、策略訊號、每日上限
 hits = evaluatePersonal({ threshold: 7 }, state, new Set(), 0);
@@ -48,7 +60,20 @@ hits = evaluatePersonal({ threshold: 7 }, state,
   new Set(["oregon.sum.size|連續一樣|2", "taiwan.sum.size|連續一樣|9"]), 0);
 assert.equal(hits.length, 0);                                     // 去重
 hits = evaluatePersonal({ threshold: 7, strategyEnabled: true, strategyN: 7 }, state, new Set(), 0);
-assert.equal(hits.filter(h => h.strategy).length, 1);             // 策略只在剛好連7
+assert.equal(hits.filter(h => h.strategy).length, 2);             // 連7/連9 皆進場/追打
+assert.equal(hits.find(h => h.strategy && h.stream.startsWith("taiwan")).hand, 3);
+assert.equal(hits.find(h => h.strategy).direction, "小");          // 連大押小
+// 追滿上限停：mart3 連12（hand 6 > cap 3）不出策略訊號
+const stateLong = { periods: { oregon: "5" }, streams: {
+  "oregon.sum.size": { name: "Oregon", same: 12, alt: 1, last: "大" } } };
+hits = evaluatePersonal({ threshold: 12, strategyEnabled: true, strategyN: 7,
+  strategyVariant: "mart3" }, stateLong, new Set(), 0);
+assert.equal(hits.filter(h => h.strategy).length, 0);
+// 只顯示不通知
+hits = evaluatePersonal({ threshold: 7,
+  streamModes: { "oregon.sum.size": "display", "taiwan.sum.size": "notify" } },
+  state, new Set(), 0);
+assert.deepEqual(hits.map(h => h.stream), ["taiwan.sum.size"]);
 hits = evaluatePersonal({ threshold: 7, dailyCap: 1 }, state, new Set(), 1);
 assert.equal(hits.length, 0);                                     // 每日上限
 hits = evaluatePersonal({ threshold: 7, enabled: false }, state, new Set(), 0);
@@ -133,7 +158,7 @@ try {
     body: JSON.stringify(state2),
   }), env);
   const colBody = await col.json();
-  assert.equal(colBody.personal.notified, 1);
+  assert.equal(colBody.personal.notified, 2); // A Discord + B 站內紀錄（inapp 預設開）
   // 同狀態再推一次：去重不重發
   const before = sent.length;
   await worker.fetch(new Request("https://x/api/collector/state", {
@@ -148,9 +173,49 @@ try {
   assert.equal((await worker.fetch(req("/api/me", "GET", b.code), env)).status, 404);
   // 首頁含個人版與警語、無下注連結字樣
   const page = await (await worker.fetch(req("/", "GET"), env)).text();
-  assert.ok(page.includes("我的通知") && page.includes("18 歲以上") && page.includes("著作財產權"));
-  assert.ok(!page.includes("sp6688"));
+  assert.ok(page.includes("我的通知") && page.includes("未滿 18 歲") && page.includes("著作財產權"));
+  assert.ok(!page.includes("sp6688"), "無投注站連結");
+  // client script 語法防回歸（PAGE 模板跳脫錯誤曾致整頁空白）
+  const clientScript = page.split("<script>")[1].split("</" + "script>")[0];
+  assert.doesNotThrow(() => new Function(clientScript), "client script 語法");
+  for (const block of ["即時監控", "統計", "分析", "通知設定", "健康檢查",
+      "策略訊號", "5 遊戲最新期號", "監測卡", "當日統計", "數據能提供多久",
+      "連幾期，下一期反轉率", "策略回測", "模擬下單計算", "資金曲線",
+      "彩球顯示／通知選擇", "我的通知紀錄", "判定與來源", "警語聲明與著作財產權"])
+    assert.ok(page.includes(block), "頁面缺區塊：" + block);
+  // gzip collector + analysis 分拆
+  const gzState = { periods: { oregon: "9" }, streams: {
+      "oregon.sum.size": { name: "Oregon", same: 1, alt: 1, last: "大" } },
+    analysis: { windows: [{ label: "半年", days: 183 }], computed_at: "x" } };
+  const gz = await worker.fetch(new Request("https://x/api/collector/state", {
+    method: "POST",
+    headers: { Authorization: "Bearer test-collector", "Content-Type": "application/json",
+               "Content-Encoding": "gzip" },
+    body: gzipSync(JSON.stringify(gzState)),
+  }), env);
+  assert.equal(gz.status, 200);
+  const analysis = await (await worker.fetch(req("/api/analysis", "GET"), env)).json();
+  assert.equal(analysis.analysis.windows[0].label, "半年");
+  const liveState = await (await worker.fetch(req("/api/state", "GET"), env)).json();
+  assert.equal(liveState.analysis, undefined, "live 不夾帶 analysis");
+  // 健康檢查端點
+  const health = await (await worker.fetch(req("/api/health-check", "GET"), env)).json();
+  assert.ok(health.pass >= 5 && health.checks.some(c => c.id === "classify"));
+  // inapp 測試 + 紀錄
+  const inappTest = await worker.fetch(req("/api/me/test", "POST", a.code,
+    { channel: "inapp" }), env);
+  assert.equal(inappTest.status, 200);
+  const aAfter = await (await worker.fetch(req("/api/me", "GET", a.code), env)).json();
+  assert.ok(aAfter.profile.deliveries.length >= 1, "站內紀錄應有測試/通知");
+  assert.equal(aAfter.profile.channels.inapp.enabled, true);
 } finally {
   globalThis.fetch = realFetch;
 }
 console.log("PUBLIC WORKER TESTS PASS (TG + personal)");
+
+// episode 編解碼 + 模擬已知案例（圖表資料形狀）
+assert.deepEqual(decodeEpisodes("012"), [
+  { losses: 0, end: "w" }, { losses: 0, end: "t" }, { losses: 0, end: "o" }]);
+const simKnown = simulateEpisodes([{ losses: 6, end: "w" }], 100, 10000, 1.95, 6);
+assert.equal(simKnown.busts, 1); assert.equal(simKnown.pnl, -6300);
+console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");

@@ -1,12 +1,14 @@
-// 彩球網頁版個人版：公開即時監控 + 每位訪客各自的通知設定與管道串接
-// 資料由既有 monitor.py（單一真相來源）每 2 分鐘推瘦身狀態到 KV；
+// 彩球網頁版個人版：與空間版（cai-qiu-jian-ce-tong-zhi-zhan）同一模式
+// 四分頁即時監控／統計／分析（回測·策略·模擬）／通知設定＋頁尾健康檢查。
+// 資料由既有 monitor.py（單一真相來源）每 2 分鐘推彙總狀態到 KV
+// （push_state.py slim()：live 與 analysis 分拆，gzip 傳輸）；
 // 本 Worker 只做顯示與逐訂閱者比對發送，不重算 streak。
-// 擁有者既有連7＋專屬 Discord（空間版/本機 hook）與本檔完全分開，不共用憑證。
-// 個人識別：伺服器產生的個人碼（只存 SHA-256 雜湊當 KV key），存瀏覽器＋個人連結。
+// 唯一保留差異：個人碼身分、每人串自己管道，不顯示擁有者摘要/憑證。
 // 憑證存 KV、UI 遮罩、API 永不回明文。無下注連結、不代下單。
 
-export const MIN_THRESHOLD = 7;
+export const MIN_THRESHOLD = 3;
 export const MAX_THRESHOLD = 12;
+export const DEFAULT_THRESHOLD = 7;
 export const DEFAULT_DAILY_CAP = 20;
 export const PERSONAL_DAILY_CAP = 50;
 export const TEST_COOLDOWN_MS = 30_000;
@@ -22,11 +24,21 @@ export const STREAM_CATALOG = [
   ["slovakia.sum.size", "斯洛伐克基諾彩 總和大小"], ["slovakia.sum.parity", "斯洛伐克基諾彩 總和單雙"],
 ];
 const STREAM_IDS = new Set(STREAM_CATALOG.map(([id]) => id));
-export const CHANNELS = ["discord", "line", "telegram", "whatsapp"];
+export const CHANNELS = ["inapp", "discord", "line", "telegram", "whatsapp"];
+export const STRATEGY_VARIANTS = [
+  ["flat1", "平注單發", 1], ["flat_chase5", "平注追打≤5手", 5],
+  ["mart3", "倍投≤3手", 3], ["mart4", "倍投≤4手", 4],
+  ["mart5", "倍投≤5手", 5], ["mart6", "倍投≤6手", 6],
+];
+export function strategyCap(variant) {
+  const v = STRATEGY_VARIANTS.find(([id]) => id === variant);
+  return v ? v[2] : 6;
+}
+const OPPOSITE = { "大": "小", "小": "大", "單": "雙", "雙": "單" };
 
-// ---- Telegram 訂閱（第一階段，行為不變） ----
+// ---- Telegram 訂閱（第一階段，門檻範圍與空間一致 3–12） ----
 export function normalizeSettings(s = {}) {
-  const t = Number.isInteger(s.threshold) ? s.threshold : 9;
+  const t = Number.isInteger(s.threshold) ? s.threshold : DEFAULT_THRESHOLD;
   return {
     threshold: Math.min(MAX_THRESHOLD, Math.max(MIN_THRESHOLD, t)),
     modeSame: s.modeSame !== false,
@@ -70,7 +82,7 @@ export function parseCommand(text) {
     case "/threshold": {
       const n = parseInt(arg, 10);
       if (!Number.isInteger(n) || n < MIN_THRESHOLD || n > MAX_THRESHOLD)
-        return { type: "error", message: `門檻請用 ${MIN_THRESHOLD}–${MAX_THRESHOLD}，例如 /threshold 9` };
+        return { type: "error", message: `門檻請用 ${MIN_THRESHOLD}–${MAX_THRESHOLD}，例如 /threshold 7` };
       return { type: "set", patch: { threshold: n } };
     }
     case "/mode":
@@ -90,8 +102,8 @@ export function parseCommand(text) {
 
 const HELP = [
   "🎱 彩球 streak 通知訂閱",
-  "/start 訂閱（預設連9期、首次觸發、每日上限20）",
-  "/threshold 7–12 設定門檻（公開版下限連7）",
+  "/start 訂閱（預設連7期、首次觸發、每日上限20）",
+  "/threshold 3–12 設定門檻",
   "/mode both|same|alt 一樣/交替模式",
   "/continue on|off 延續每期通知（預設 off）",
   "/cap 1–50 每日通知上限",
@@ -101,49 +113,78 @@ const HELP = [
   "18+。本服務僅供統計娛樂，回測顯示連期無正期望規律，不提供下注建議。",
 ].join("\n");
 
-// ---- 個人版 ----
+// ---- 個人版（欄位與空間版「我的通知」一致＋每日上限/延續防洗版） ----
+const STREAM_MODES = ["both", "display", "notify", "off"];
 export function normalizePersonal(s = {}) {
-  const t = Number.isInteger(s.threshold) ? s.threshold : MIN_THRESHOLD;
-  const sn = Number.isInteger(s.strategyN) ? s.strategyN : MIN_THRESHOLD;
+  const t = Number.isInteger(s.threshold) ? s.threshold : DEFAULT_THRESHOLD;
+  const threshold = Math.min(MAX_THRESHOLD, Math.max(MIN_THRESHOLD, t));
+  const nearRaw = Number.isInteger(s.nearThreshold) ? s.nearThreshold : 6;
+  const sn = Number.isInteger(s.strategyN) ? s.strategyN : DEFAULT_THRESHOLD;
+  // 每種顯示/通知模式；舊版 streams 陣列（通知篩選）轉換：選中=兩者、未選=只顯示
+  const streamModes = {};
+  for (const [id] of STREAM_CATALOG) {
+    const m = s.streamModes?.[id];
+    if (STREAM_MODES.includes(m)) streamModes[id] = m;
+    else if (Array.isArray(s.streams))
+      streamModes[id] = s.streams.includes(id) ? "both" : "display";
+    else streamModes[id] = "both";
+  }
+  const notifyStreams = STREAM_CATALOG.map(([id]) => id)
+    .filter(id => streamModes[id] === "both" || streamModes[id] === "notify");
   return {
     enabled: s.enabled !== false,
-    threshold: Math.min(MAX_THRESHOLD, Math.max(MIN_THRESHOLD, t)),
+    threshold,
+    nearThreshold: Math.min(Math.max(2, nearRaw), Math.max(2, threshold - 1)),
     modeSame: s.modeSame !== false,
     modeAlt: s.modeAlt !== false,
-    continueNotify: s.continueNotify !== false, // 個人版預設達門檻後每期通知
+    continueNotify: s.continueNotify !== false, // 預設達門檻後每期通知（同空間）
     dailyCap: Math.min(200, Math.max(1, Number.isInteger(s.dailyCap) ? s.dailyCap : PERSONAL_DAILY_CAP)),
-    streams: Array.isArray(s.streams) ? s.streams.filter(x => STREAM_IDS.has(x)) : null, // null=全部16種
+    streamModes,
+    streams: notifyStreams.length === STREAM_CATALOG.length ? null : notifyStreams,
     strategyEnabled: s.strategyEnabled === true,
-    strategyN: Math.min(MAX_THRESHOLD, Math.max(MIN_THRESHOLD, sn)),
+    strategyN: Math.min(9, Math.max(3, sn)),
+    strategyVariant: STRATEGY_VARIANTS.some(([id]) => id === s.strategyVariant)
+      ? s.strategyVariant : "mart6",
   };
 }
 
 // 個人版判定：去重靠 sentKeys（stream|mode|period），不靠 prevPeriod，
 // 派送失敗的管道下一輪 collector 推送可重試；建立/儲存時 seed 當下命中避免補發舊訊號。
+// 策略訊號同空間：連 N 期一樣押反邊進場、延續標追打手數、追滿上限停。
 export function evaluatePersonal(settings, state, sentKeys, todayCount) {
   const cfg = normalizePersonal(settings);
   const out = [];
   if (!cfg.enabled || todayCount >= cfg.dailyCap) return out;
+  const cap = strategyCap(cfg.strategyVariant);
   for (const [id, st] of Object.entries(state.streams || {})) {
     if (!STREAM_IDS.has(id)) continue;
-    if (cfg.streams && !cfg.streams.includes(id)) continue;
+    const mode = cfg.streamModes[id];
+    if (mode !== "both" && mode !== "notify") continue;
     const game = id.split(".")[0];
     const period = state.periods?.[game];
     if (!period) continue;
     const checks = [];
     if (cfg.modeSame) checks.push(["連續一樣", st.same]);
     if (cfg.modeAlt) checks.push(["連續交替", st.alt]);
-    for (const [mode, len] of checks) {
+    for (const [modeName, len] of checks) {
       const hit = cfg.continueNotify ? len >= cfg.threshold : len === cfg.threshold;
       if (hit) {
-        const key = `${id}|${mode}|${period}`;
+        const key = `${id}|${modeName}|${period}`;
         if (!sentKeys.has(key))
-          out.push({ stream: id, name: st.name, mode, length: len, last: st.last, key });
+          out.push({ stream: id, name: st.name, mode: modeName, length: len,
+                     last: st.last, period, key });
       }
-      if (cfg.strategyEnabled && len === cfg.strategyN) {
-        const key = `strategy|${id}|${mode}|${period}`;
+      if (todayCount + out.length >= cfg.dailyCap) return out;
+    }
+    if (cfg.strategyEnabled && st.same >= cfg.strategyN && st.last) {
+      const hand = st.same - cfg.strategyN + 1;
+      if (hand <= cap) {
+        const key = `strategy|${id}|${period}`;
         if (!sentKeys.has(key))
-          out.push({ stream: id, name: st.name, mode, length: len, last: st.last, key, strategy: true });
+          out.push({ stream: id, name: st.name, mode: "策略訊號",
+                     length: st.same, last: st.last, period, key, strategy: true,
+                     hand, cap, direction: OPPOSITE[st.last] || "",
+                     variant: cfg.strategyVariant });
       }
       if (todayCount + out.length >= cfg.dailyCap) return out;
     }
@@ -153,13 +194,14 @@ export function evaluatePersonal(settings, state, sentKeys, todayCount) {
 
 export function formatHits(hits) {
   const lines = hits.map(h => h.strategy
-    ? `📊 策略訊號（模擬）：${h.name} ${h.mode} ${h.length} 期觸發，追打上限 6 手，僅模擬不下注（最新 ${h.last}）`
+    ? `📊 策略訊號（模擬）：${h.name} 連${h.last} ${h.length} 期，${h.hand === 1 ? "進場" : `追打第 ${h.hand}/${h.cap} 手`}押${h.direction}，僅模擬不下注`
     : `${h.name}：${h.mode} ${h.length} 期（最新 ${h.last}）`);
   return "🎱 彩球 streak 通知\n" + lines.join("\n") +
     "\n18+ 統計娛樂，無正期望規律，不提供下注建議。";
 }
 
 const VALIDATORS = {
+  inapp: () => true,
   discord: c => /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/\d+\/[\w-]+$/.test(c.webhook || ""),
   line: c => /^U[0-9a-f]{32}$/.test(c.userId || "") && (c.token || "").length >= 20,
   telegram: c => /^-?\d+$/.test(String(c.chatId || "")) &&
@@ -167,7 +209,7 @@ const VALIDATORS = {
   whatsapp: c => /^\+?\d{8,15}$/.test(c.phone || "") && (c.apikey || "").length >= 4,
 };
 const SECRET_FIELDS = {
-  discord: ["webhook"], line: ["userId", "token"],
+  inapp: [], discord: ["webhook"], line: ["userId", "token"],
   telegram: ["chatId", "botToken"], whatsapp: ["phone", "apikey"],
 };
 
@@ -187,13 +229,14 @@ export function publicProfile(profile) {
   for (const name of CHANNELS) {
     const c = profile.channels?.[name] || {};
     channels[name] = {
-      enabled: c.enabled === true,
+      enabled: name === "inapp" ? c.enabled !== false : c.enabled === true,
       configured: channelConfigured(name, c),
       masked: Object.fromEntries(SECRET_FIELDS[name].map(f => [f, mask(c[f])])),
       status: c.status || null,
     };
   }
   return { settings: normalizePersonal(profile.settings), channels,
+           deliveries: (profile.deliveries || []).slice(0, 30),
            createdAt: profile.createdAt || null };
 }
 
@@ -203,7 +246,7 @@ export function mergeChannels(existing = {}, incoming = {}) {
   for (const name of CHANNELS) {
     const prev = existing[name] || {};
     const inc = incoming[name] || {};
-    const merged = { ...prev, enabled: inc.enabled === true };
+    const merged = { ...prev, enabled: name === "inapp" ? inc.enabled !== false : inc.enabled === true };
     for (const f of SECRET_FIELDS[name]) {
       if (inc[f] === null) delete merged[f];
       else if (typeof inc[f] === "string" && inc[f].trim()) merged[f] = inc[f].trim();
@@ -271,6 +314,7 @@ async function tgSend(env, chatId, text) {
 }
 
 // 逐個人訂閱者派送：每管道獨立去重與狀態，失敗不影響他人/他管道。
+// 站內（inapp）寫入個人通知紀錄（deliveries），同空間版「我的通知紀錄」。
 async function dispatchPersonal(env, state) {
   const today = taipeiDate();
   let profiles = 0, notified = 0;
@@ -283,20 +327,29 @@ async function dispatchPersonal(env, state) {
     const allSent = new Set(profile.sentKeys || []);
     const hits = evaluatePersonal(profile.settings, state, allSent, count);
     if (!hits.length) continue;
-    const text = formatHits(hits);
     let anyOk = false, dirty = false;
+    const results = {};
     profile.sentByChannel = profile.sentByChannel || {};
     for (const name of CHANNELS) {
-      const cfg = profile.channels?.[name];
-      if (!cfg?.enabled || !channelConfigured(name, cfg)) continue;
+      const cfg = profile.channels?.[name] || {};
+      const enabled = name === "inapp" ? cfg.enabled !== false : cfg.enabled === true;
+      if (!enabled || !channelConfigured(name, cfg)) continue;
       const sentCh = new Set(profile.sentByChannel[name] || []);
       const pending = hits.filter(h => !sentCh.has(h.key));
-      if (!pending.length) continue;
+      if (!pending.length) { results[name] = "recorded"; continue; }
+      if (name === "inapp") {
+        results[name] = "recorded";
+        anyOk = true; dirty = true;
+        profile.sentByChannel[name] = [...sentCh, ...pending.map(h => h.key)].slice(-300);
+        continue;
+      }
       let res;
       try { res = await SENDERS[name](env, cfg, formatHits(pending)); }
       catch (e) { res = { ok: false, error: String(e).slice(0, 120) }; }
       cfg.status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"),
                      at: new Date().toISOString() };
+      profile.channels[name] = cfg;
+      results[name] = res.ok ? "sent" : "failed";
       dirty = true;
       if (res.ok) {
         anyOk = true;
@@ -308,6 +361,11 @@ async function dispatchPersonal(env, state) {
       profile.sentKeys = [...allSent, ...hits.map(h => h.key)].slice(-300);
       profile.countDate = today;
       profile.count = count + hits.length;
+      const at = new Date().toISOString();
+      profile.deliveries = [...hits.map(h => ({
+        at, name: h.name, mode: h.mode, length: h.length, last: h.last,
+        period: h.period, strategy: !!h.strategy, results,
+      })), ...(profile.deliveries || [])].slice(0, 50);
       dirty = true;
     }
     if (dirty) await env.KV.put(k.name, JSON.stringify(profile));
@@ -319,11 +377,22 @@ async function handleCollector(request, env) {
   const auth = request.headers.get("Authorization") || "";
   if (!env.COLLECTOR_TOKEN || auth !== `Bearer ${env.COLLECTOR_TOKEN}`)
     return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-  const state = await request.json().catch(() => null);
+  let state = null;
+  try {
+    if ((request.headers.get("Content-Encoding") || "").includes("gzip")) {
+      const stream = request.body.pipeThrough(new DecompressionStream("gzip"));
+      state = JSON.parse(await new Response(stream).text());
+    } else {
+      state = await request.json();
+    }
+  } catch { state = null; }
   if (!state || !state.streams || !state.periods)
     return Response.json({ ok: false, error: "bad_state" }, { status: 400 });
   const prev = await env.KV.get("state", "json");
+  const analysis = state.analysis || null;
+  delete state.analysis;
   await env.KV.put("state", JSON.stringify(state));
+  if (analysis) await env.KV.put("analysis", JSON.stringify(analysis));
   const today = taipeiDate();
   let notified = 0, subs = 0;
   const list = await env.KV.list({ prefix: "sub:" });
@@ -384,6 +453,145 @@ async function handleTelegram(request, env) {
   return Response.json({ ok: true });
 }
 
+// ---- 健康檢查（偵測程式，只讀不改資料；同空間版頁尾入口） ----
+export function classifySum(metric, kind, sum, superNum) {
+  if (metric === "sum") {
+    if (sum === 810 || sum == null) return null;
+    return kind === "size" ? (sum > 810 ? "大" : "小") : (sum % 2 ? "單" : "雙");
+  }
+  if (superNum == null) return null;
+  return kind === "size" ? (superNum >= 41 ? "大" : "小") : (superNum % 2 ? "單" : "雙");
+}
+export function streaksOf(seq) {
+  let same = 0, alt = 0, prev = null;
+  for (const v of seq) {
+    if (v == null) { same = 0; alt = 0; }
+    else if (prev == null) { same = 1; alt = 1; }
+    else if (v === prev) { same += 1; alt = 1; }
+    else { same = 1; alt += 1; }
+    prev = v;
+  }
+  return [same, alt];
+}
+const EP_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+export function decodeEpisodes(text) {
+  return [...(text || "")].map(ch => {
+    const v = EP_ALPHABET.indexOf(ch);
+    return { losses: Math.floor(v / 3), end: ["w", "t", "o"][v % 3] };
+  });
+}
+export function simulateEpisodes(eps, base, bankroll, payout, cap) {
+  let bal = bankroll, minBal = bankroll, pnl = 0, wagered = 0;
+  let settled = 0, wins = 0, busts = 0, ties = 0, opens = 0, ruinAt = null, worst = 0;
+  const curve = [bal];
+  for (let i = 0; i < eps.length; i++) {
+    const { losses, end } = eps[i];
+    if (end === "o" && losses < cap) { opens++; continue; }
+    let ep = 0, done = false;
+    for (let k = 1; k <= cap; k++) {
+      const bet = base * 2 ** (k - 1);
+      if (k <= losses) {
+        if (bal < bet) { ruinAt = i + 1; break; }
+        bal -= bet; ep -= bet; wagered += bet;
+        minBal = Math.min(minBal, bal);
+        if (k === cap) { busts++; done = true; }
+      } else if (end === "w") {
+        if (bal < bet) { ruinAt = i + 1; break; }
+        bal += bet * (payout - 1); ep += bet * (payout - 1); wagered += bet;
+        wins++; done = true; break;
+      } else if (end === "t") { ties++; done = true; break; }
+      else break;
+    }
+    minBal = Math.min(minBal, bal);
+    if (ruinAt !== null) { pnl += ep; curve.push(bal); break; }
+    if (done) { settled++; pnl += ep; worst = Math.min(worst, ep); curve.push(bal); }
+    else opens++;
+  }
+  let peak = curve[0] ?? bankroll, dd = 0;
+  for (const c of curve) { peak = Math.max(peak, c); dd = Math.max(dd, peak - c); }
+  return { triggers: eps.length, settled, wins, busts, ties, open: opens,
+           wagered, pnl, bankrollStart: bankroll, bankrollEnd: bal,
+           bankrollMin: minBal, maxDrawdown: dd, worstEpisode: worst,
+           ruin: ruinAt !== null, ruinAtTrigger: ruinAt, curve,
+           winPct: wins + busts ? Math.round(wins * 10000 / (wins + busts)) / 100 : null,
+           roiPct: wagered ? Math.round(pnl * 10000 / wagered) / 100 : null };
+}
+
+async function handleHealthCheck(env) {
+  const checks = [];
+  const add = (id, label, ok, detail, warnOnly = false) =>
+    checks.push({ id, label, status: ok ? "pass" : warnOnly ? "warn" : "fail", detail });
+  const boundary = [
+    ["總和810大小=和", classifySum("sum", "size", 810, null), null],
+    ["總和810單雙=和", classifySum("sum", "parity", 810, null), null],
+    ["總和811=大", classifySum("sum", "size", 811, null), "大"],
+    ["總和809=小", classifySum("sum", "size", 809, null), "小"],
+    ["超級40=小", classifySum("super", "size", null, 40), "小"],
+    ["超級41=大", classifySum("super", "size", null, 41), "大"],
+    ["超級缺號=null", classifySum("super", "size", null, null), null],
+  ];
+  const bad = boundary.filter(([, got, want]) => got !== want).map(([n]) => n);
+  add("classify", "大小單雙判定邊界", bad.length === 0,
+      bad.length ? `不符：${bad.join("、")}` : "810 和、811 大、809 小、超級 40 小/41 大皆正確");
+  const streakCases = [
+    [Array(9).fill("大"), 9, 1],
+    [["大", "小", "大", "小", "大", "小"], 1, 6],
+    [["大", "大", null, "大"], 1, 1],
+    [["大", "大", null], 0, 0],
+  ];
+  const streakBad = streakCases.filter(([seq, s, a]) => {
+    const [gs, ga] = streaksOf(seq); return gs !== s || ga !== a;
+  });
+  add("streak", "streak 計算（含和中斷）", streakBad.length === 0,
+      streakBad.length ? "streak 計算不符" : "連9、交替6、和中斷、最新和歸零皆正確");
+  const ep = decodeEpisodes("0123456789aB");
+  add("episode-codec", "episode 編解碼往返",
+      ep.length === 12 && ep[11].losses === 12 && ep[1].end === "t",
+      "連輸手數（0–12）+結尾 w/t/o 往返一致");
+  const sim = simulateEpisodes([{ losses: 6, end: "w" }], 100, 10000, 1.95, 6);
+  add("simulate-known", "模擬下單已知案例", sim.busts === 1 && sim.pnl === -6300,
+      `連輸6手追滿應爆倉 -6,300，實得損益 ${sim.pnl}、爆倉 ${sim.busts} 次`);
+  const sanitized = normalizePersonal({ threshold: 99, nearThreshold: 99,
+    streamModes: { "oregon.sum.size": "notify", "taiwan.sum.size": "bogus" },
+    strategyN: 99, strategyVariant: "bogus" });
+  add("settings-sanitize", "通知設定防呆",
+      sanitized.threshold === 12 && sanitized.nearThreshold === 11 &&
+      sanitized.streamModes["oregon.sum.size"] === "notify" &&
+      sanitized.streamModes["taiwan.sum.size"] === "both" &&
+      sanitized.strategyN === 9 && sanitized.strategyVariant === "mart6",
+      "超界門檻夾回 3–12、接近警示 < 門檻、每種模式與策略防呆");
+  const state = await env.KV.get("state", "json");
+  const analysis = await env.KV.get("analysis", "json");
+  const streamCount = Object.keys(state?.streams || {}).length;
+  add("collector-state", "collector 推送狀態", streamCount === 16,
+      streamCount === 16 ? `16 種即時資料已推送，更新於 ${state.updated_at || "未知"}`
+                         : `目前 ${streamCount} 種（推送未接通或中斷時顯示尚無資料）`,
+      streamCount === 0);
+  if (state?.updated_at) {
+    const ageMin = Math.round((Date.now() - new Date(state.updated_at)) / 60000);
+    add("freshness", "資料新鮮度", ageMin <= 10,
+        ageMin <= 10 ? `資料 ${ageMin} 分鐘前更新（每 2 分鐘推送）`
+                     : `資料已 ${ageMin} 分鐘未更新，推送可能中斷`, ageMin > 10);
+  }
+  for (const [gid, name] of [["oregon", "Oregon Keno"], ["taiwan", "台灣賓果賓果"],
+      ["greece", "希臘基諾彩"], ["canada_w", "加拿大西部基諾彩"], ["slovakia", "斯洛伐克基諾彩"]]) {
+    const l = state?.latest?.[gid];
+    const numsOk = !!l && Array.isArray(l.numbers) && l.numbers.length === 20 &&
+      new Set(l.numbers).size === 20 && l.numbers.every(n => n >= 1 && n <= 80);
+    add(`data-${gid}`, `${name} 資料`, numsOk,
+        l ? `最新期號 ${l.period}，號碼${numsOk ? "20 個不重複 1–80" : "異常"}`
+          : "尚無資料（推送未接通）", !l);
+  }
+  add("analysis", "分析彙總（回測/策略/模擬）",
+      !!(analysis?.windows?.length && analysis?.strategy && analysis?.simulator),
+      analysis ? `窗口 ${analysis.windows?.length || 0} 個、期數快選 ${analysis.periodWindows?.length || 0} 檔，計算於 ${analysis.computed_at || "未知"}`
+               : "分析彙總尚未推送（統計/分析分頁顯示尚無資料）", !analysis);
+  const counts = { pass: 0, warn: 0, fail: 0 };
+  for (const c of checks) counts[c.status]++;
+  return Response.json({ ok: true, checkedAt: new Date().toISOString(),
+                         ...counts, checks });
+}
+
 // ---- 個人 API ----
 async function loadProfile(request, env) {
   const code = request.headers.get("X-Personal-Code") || "";
@@ -409,8 +617,9 @@ async function handlePersonalCreate(request, env) {
   if (made >= 5) return Response.json({ ok: false, error: "too_many_profiles_today" }, { status: 429 });
   const code = generateCode();
   const key = await profileKey(code);
-  const profile = { settings: normalizePersonal({}), channels: {},
-                    sentKeys: [], sentByChannel: {}, count: 0,
+  const profile = { settings: normalizePersonal({}),
+                    channels: { inapp: { enabled: true } },
+                    sentKeys: [], sentByChannel: {}, deliveries: [], count: 0,
                     countDate: taipeiDate(), createdAt: new Date().toISOString() };
   await seedBaseline(env, profile);
   await env.KV.put(key, JSON.stringify(profile));
@@ -447,7 +656,8 @@ async function handlePersonal(request, env, url) {
     const name = body.channel;
     if (!CHANNELS.includes(name))
       return Response.json({ ok: false, error: "bad_channel" }, { status: 400 });
-    const cfg = profile.channels?.[name];
+    profile.channels = profile.channels || {};
+    const cfg = profile.channels[name] || (name === "inapp" ? { enabled: true } : null);
     if (!cfg || !channelConfigured(name, cfg))
       return Response.json({ ok: false, error: "not_configured" }, { status: 400 });
     const now = Date.now();
@@ -456,12 +666,20 @@ async function handlePersonal(request, env, url) {
       return Response.json({ ok: false, error: "rate_limited_30s" }, { status: 429 });
     profile.lastTestAt[name] = now;
     let res;
-    try {
-      res = await SENDERS[name](env, cfg,
-        "🎱 彩球監測測試通知：你的管道已串接。18+ 統計娛樂，無正期望規律。");
-    } catch (e) { res = { ok: false, error: String(e).slice(0, 120) }; }
+    if (name === "inapp") {
+      res = { ok: true };
+      profile.deliveries = [{ at: new Date().toISOString(), name: "測試通知",
+        mode: "站內測試", length: 0, last: "", period: "",
+        results: { inapp: "recorded" } }, ...(profile.deliveries || [])].slice(0, 50);
+    } else {
+      try {
+        res = await SENDERS[name](env, cfg,
+          "🎱 彩球監測測試通知：你的管道已串接。18+ 統計娛樂，無正期望規律。");
+      } catch (e) { res = { ok: false, error: String(e).slice(0, 120) }; }
+    }
     cfg.status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"),
                    at: new Date().toISOString(), test: true };
+    profile.channels[name] = cfg;
     await env.KV.put(key, JSON.stringify(profile));
     return Response.json({ ok: res.ok, channel: name, error: res.ok ? null : cfg.status.error },
       { status: res.ok ? 200 : 502 });
@@ -469,230 +687,1612 @@ async function handlePersonal(request, env, url) {
   return Response.json({ ok: false, error: "not_found" }, { status: 404 });
 }
 
+const GAMES_META = [
+  { id: "oregon", name: "Oregon Keno", intervalMin: 4, drawsPerDay: 344, superLabel: "BullsEye",
+    sourceName: "988cp 公開開獎頁", sourceUrl: "https://m.988cp.net/history?g=OREKeno",
+    sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
+  { id: "taiwan", name: "台灣賓果賓果", intervalMin: 5, drawsPerDay: 203, superLabel: "超級獎號",
+    sourceName: "988cp 公開開獎頁", sourceUrl: "https://m.988cp.net/history?g=BingoBingo",
+    sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
+  { id: "greece", name: "希臘基諾彩", intervalMin: 5, drawsPerDay: 288, superLabel: "BullsEye",
+    sourceName: "luckyplay.gr（OPAP 資料）", sourceUrl: "https://www.luckyplay.gr/en/opap-draws/kino",
+    sourceOnce: "一次近 100 期，另可逐日查詢整天 288 期", sourceDepth: "逐日回溯實測至少 2 年，已回補半年" },
+  { id: "canada_w", name: "加拿大西部基諾彩", intervalMin: 5, drawsPerDay: 264, superLabel: null,
+    sourceName: "kenospots 公開開獎頁", sourceUrl: "https://kenospots.com/provinces/wclc-keno/results/",
+    sourceOnce: "一次近 10 期", sourceDepth: "無歷史查詢，靠刷新累積" },
+  { id: "slovakia", name: "斯洛伐克基諾彩", intervalMin: 2, drawsPerDay: 720, superLabel: null,
+    sourceName: "988cp 公開開獎頁", sourceUrl: "https://m.988cp.net/history?g=SKKeno",
+    sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
+];
+
 const PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>彩球監測通知站</title>
-<meta name="description" content="16 種大小單雙 streak 即時監控，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
+<meta name="description" content="16 種大小單雙 streak 即時監控、統計、回測策略模擬，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
 <style>
-*{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0b1220;color:#e8eef7;margin:0;padding:14px}
-.wrap{max-width:960px;margin:auto}h1{font-size:22px;margin:4px 0}.sub{color:#9fb0c7;font-size:14px;line-height:1.6}
-.tabs{display:flex;gap:8px;margin:14px 0}.tabs button{flex:1;padding:12px 4px;border:0;border-radius:999px;background:#1c2a44;color:#9fb0c7;font-size:15px;font-weight:700;white-space:nowrap}
-.tabs button.on{background:#e8eef7;color:#0b1220}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
-.card{background:#141f33;border-radius:14px;padding:14px;box-shadow:0 1px 4px rgba(20,40,80,.08);margin-bottom:12px}
-.card b{font-size:15px}.big{font-size:26px;font-weight:800}.warn{color:#c0392b}
-.bar{height:8px;background:#1c2a44;border-radius:4px;overflow:hidden;display:flex;margin-top:8px}
-.bar i{display:block;height:100%}.meta{color:#9fb0c7;font-size:13px;margin-top:6px;line-height:1.6}
-label{display:block;font-size:14px;font-weight:700;margin:12px 0 4px}
-input,select{width:100%;padding:11px;border:1px solid #2c3d5c;border-radius:10px;font-size:16px;background:#0f1930;color:#e8eef7}
-.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:140px}
-.chk{display:flex;align-items:center;gap:8px;font-weight:600;margin:8px 0}.chk input{width:22px;height:22px;flex:none}
-.streams{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px}
-@media(max-width:560px){.streams{grid-template-columns:1fr}}
-.btn{padding:12px 18px;border:0;border-radius:999px;background:#1a56db;color:#fff;font-size:16px;font-weight:700;margin:10px 6px 0 0}
-.btn.alt{background:#1c2a44;color:#e8eef7}.btn.danger{background:#c0392b}
-.msg{font-size:14px;margin-top:10px;line-height:1.6}.ok{color:#137333}.err{color:#c0392b}
-footer{color:#9fb0c7;font-size:13px;line-height:1.8;margin-top:22px;background:transparent;border-radius:14px;padding:14px}
-a{color:#7db3ff}.warncard{background:#3a1414;border-radius:14px;padding:14px;line-height:1.7;font-size:14px;margin:12px 0}.warncard b{color:#ff5a5a}.refresh{float:right}.table{width:100%;border-collapse:collapse;font-size:13px}.table td,.table th{padding:7px 4px;border-bottom:1px solid #22314e;text-align:right}.table td:first-child,.table th:first-child{text-align:left}.hidden{display:none}
-</style></head><body><div class="wrap">
-<div class="sub">16 種大小單雙・通知門檻每人可在通知設定自訂・後台每 2 分鐘刷新（即時監控頁每 60 秒）・時間皆台北時間<br><span id="upd">載入中…</span></div>
-<div style="text-align:right"><button class="btn" id="btn-refresh" style="margin-top:6px">立即刷新</button></div>
-<div class="warncard"><b>18+ 警語</b> 未滿 18 歲請勿使用。本站僅供開獎資料監測、統計與模擬，不提供投注或下單服務；每期開獎獨立隨機，過去連續與回測結果不代表未來，任何策略均不保證獲利。<a href="#footer">完整聲明</a></div>
-<div class="tabs"><button id="tab-live" class="on">即時監控</button><button id="tab-stats">統計</button><button id="tab-analysis">分析</button><button id="tab-me">通知設定</button></div>
-
-<section id="view-live"><div class="grid" id="kpi" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:12px"></div><div class="card"><b>5 遊戲最新期號</b><div id="games" class="meta">載入中…</div></div><div class="card"><b>16 種 streak（依最長排序）</b><div id="sorted" class="meta">載入中…</div></div><div class="grid" id="grid"></div></section>
-<section id="view-stats" class="hidden"><div class="card"><b>統計（近 300 期分布與最長連期）</b><div id="stats-body" class="meta">載入中…</div></div></section>
-<section id="view-analysis" class="hidden"><div class="card"><b>分析（回測：達連期後下一期反轉率）</b><div id="analysis-body" class="meta">載入中…</div></div></section>
-
-<section id="view-me" class="hidden">
-<div class="card" id="me-start">
-<b>我的通知</b>
-<div class="meta">每個人各自一份，所有管道都能串接</div>
-<div class="meta">不用帳號：建立後會給你一組個人碼，設定存在伺服器，換手機用個人連結就能找回。個人碼等同鑰匙，不要傳給別人。</div>
-<button class="btn" id="btn-create">建立我的通知</button>
-<label>已有個人碼？貼上找回</label>
-<div class="row"><input id="input-code" placeholder="k 開頭的個人碼" autocomplete="off"><button class="btn alt" id="btn-restore" style="flex:none">找回設定</button></div>
-<div class="msg" id="start-msg"></div>
+:root{color-scheme:light dark;--bg:#f3f6fb;--surface:#fff;--surface-alt:#eef2f8;--text:#152238;--dim:#64748f;--border:#e1e8f2;--accent:#1d5fd6;--on-accent:#fff;--radius:16px;--good:#0e8a5f;--bad:#d92d20;--big:#d92d20;--small:#2563eb;--odd:#b54708;--even:#7c3aed;--alert:#d92d20;--alert-bg:#fef1f0;--ball:#1d2a3d;--ball-text:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1420;--surface:#16202f;--surface-alt:#1d2a3d;--text:#eaf0f8;--dim:#93a5bc;--border:#263449;--accent:#4d8dff;--good:#2fbf8f;--bad:#ff5a4e;--big:#ff5a4e;--small:#5b9bff;--odd:#ffb224;--even:#b78cff;--alert:#ff3b30;--alert-bg:#2b1416;--ball:#e8eef6;--ball-text:#131c28}}
+*{box-sizing:border-box}body{font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;font-variant-numeric:tabular-nums}
+main{max-width:1024px;margin:auto;padding:0 16px 48px}
+button,select,summary,input:not([type=checkbox]){min-height:36px}
+button{font:inherit;cursor:pointer}button:disabled{opacity:.5;cursor:default}
+.head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding-top:16px}
+.head p{font-size:14px;color:var(--dim);margin:0}
+.head .right{margin-left:auto;display:flex;align-items:center;gap:8px}
+.status{font-size:12px;color:var(--dim)}
+.btn{border:0;border-radius:999px;background:var(--accent);color:var(--on-accent);padding:6px 16px;font-size:14px;font-weight:700}
+.btn.alt{background:var(--surface-alt);color:var(--text)}
+.btn.danger{background:var(--alert);color:#fff}
+.warncard{margin-top:12px;border-radius:var(--radius);background:var(--alert-bg);padding:8px 12px;font-size:13px;line-height:1.7}
+.warncard b{color:var(--alert);font-weight:900;margin-right:4px}
+.warncard button{background:none;border:0;font-weight:700;text-decoration:underline;text-underline-offset:2px;color:var(--text);padding:0;min-height:0}
+.tabs{position:sticky;top:8px;z-index:20;margin-top:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;border-radius:var(--radius);background:var(--bg);padding:4px}
+.tabs button{border:0;border-radius:999px;padding:8px 8px;font-size:14px;font-weight:700;background:var(--surface);color:var(--dim);box-shadow:0 1px 2px rgba(0,0,0,.06);white-space:nowrap}
+.tabs button.on{background:var(--text);color:var(--bg)}
+.card{margin-top:16px;border-radius:var(--radius);background:var(--surface);padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
+@media(min-width:640px){.card{padding:20px}}
+.card>h2{font-size:16px;font-weight:900;margin:0}
+.card>h2 .sub{display:block;font-size:14px;font-weight:400;color:var(--dim)}
+@media(min-width:640px){.card>h2 .sub{display:inline;margin-left:8px}}
+.kpis{margin-top:16px;display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+@media(min-width:1024px){.kpis{grid-template-columns:repeat(4,1fr)}}
+.kpi{border-radius:var(--radius);background:var(--surface);padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
+.kpi .l{font-size:12px;font-weight:700;letter-spacing:.02em;color:var(--dim);margin:0}
+.kpi .v{margin-top:4px;font-size:20px;font-weight:900;line-height:1.25;overflow-wrap:anywhere}
+@media(min-width:640px){.kpi .v{font-size:24px}}
+.kpi .n{margin-top:6px;font-size:12px;line-height:1.45;color:var(--dim)}
+.seg{display:flex;flex-wrap:wrap;gap:6px}
+.seg button,.chip{border:0;border-radius:999px;padding:6px 14px;font-size:14px;font-weight:700;background:var(--surface-alt);color:var(--dim)}
+.seg button.on,.chip.on{background:var(--text);color:var(--bg)}
+.chip .s{margin-left:6px;font-size:12px;font-weight:400;opacity:.8}
+.ball{display:inline-flex;flex:none;align-items:center;justify-content:center;border-radius:999px;font-weight:900;color:#fff;width:36px;height:36px;font-size:16px}
+.ball.sm{width:28px;height:28px;font-size:12px}.ball.lg{width:48px;height:48px;font-size:20px}
+.progress{height:8px;overflow:hidden;border-radius:999px;background:var(--surface-alt)}
+.progress i{display:block;height:100%;border-radius:999px;transition:width .5s}
+.revbar{position:relative;height:10px;width:100%;overflow:hidden;border-radius:999px;background:var(--surface-alt)}
+.revbar .ci{position:absolute;top:0;height:100%;background:var(--dim);opacity:.3}
+.revbar .mid{position:absolute;left:50%;top:0;height:100%;width:1px;background:var(--text);opacity:.5}
+.revbar .pt{position:absolute;top:0;height:100%;width:3px;transform:translateX(-50%);border-radius:2px;background:var(--accent)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:10px 8px;text-align:left;vertical-align:top}
+thead th{background:var(--surface-alt);color:var(--dim);font-weight:700}
+tbody tr{border-top:1px solid var(--border)}
+tr.sel{background:var(--surface-alt)}tr.clickable{cursor:pointer}
+.tblwrap{margin-top:16px;overflow:hidden;border-radius:var(--radius);border:1px solid var(--border)}
+.hide-sm{display:none}@media(min-width:640px){.hide-sm{display:table-cell}}
+.hide-md{display:none}@media(min-width:768px){.hide-md{display:table-cell}}
+.meta{color:var(--dim);font-size:13px;line-height:1.65}
+.small{font-size:12px;color:var(--dim);line-height:1.65}
+.badge{display:inline-block;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:700;color:#fff;vertical-align:middle;margin-left:8px}
+.badge.alert{background:var(--alert)}.badge.near{background:var(--odd)}.badge.strat{background:var(--accent);color:var(--on-accent)}.badge.dim{background:var(--surface-alt);color:var(--dim)}
+ul.rows{list-style:none;margin:8px 0 0;padding:0}
+ul.rows>li{padding:10px 0;border-top:1px solid var(--border)}
+ul.rows>li:first-child{border-top:0}
+.flex{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.ml-auto{margin-left:auto}
+.grid2{display:grid;gap:24px}@media(min-width:1024px){.grid2{grid-template-columns:1fr 1fr}}
+.grid24{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}@media(min-width:1024px){.grid24{grid-template-columns:repeat(4,1fr)}}
+.altbox{border-radius:var(--radius);background:var(--surface-alt);padding:12px}
+h3.sec{font-size:14px;font-weight:900;margin:0}
+details>summary{cursor:pointer;font-weight:900}
+input[type=text],input[type=password],input[type=number],select{width:100%;border:1px solid var(--border);border-radius:12px;background:var(--surface);color:var(--text);padding:8px 12px;font-size:16px;font-weight:700;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+label.f{display:block;font-size:14px;font-weight:700}
+label.f input,label.f select{margin-top:4px}
+.formgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin-top:12px}
+@media(min-width:640px){.formgrid{grid-template-columns:repeat(3,1fr)}}
+footer{margin-top:40px;border-top:1px solid var(--border);padding-top:16px;scroll-margin-top:16px}
+footer h2{font-size:14px;font-weight:900;margin:0}
+footer ul{margin:8px 0 0;padding-left:20px;font-size:14px;line-height:1.75;color:var(--dim)}
+footer li{margin-top:6px}footer strong{color:var(--text)}
+.linkbtn{background:none;border:0;font-size:12px;font-weight:700;color:var(--dim);text-decoration:underline;text-underline-offset:4px}
+.hidden{display:none!important}
+.numballs{display:flex;flex-wrap:wrap;gap:6px}
+.numball{display:flex;height:36px;width:36px;align-items:center;justify-content:center;border-radius:999px;font-size:14px;font-weight:900;background:var(--ball);color:var(--ball-text)}
+.numball.super{box-shadow:0 0 0 3px var(--alert)}
+.road{display:flex;flex-wrap:wrap;gap:4px;margin-top:12px}
+.road span{display:flex;height:24px;width:24px;align-items:center;justify-content:center;border-radius:999px;font-size:12px;font-weight:700;color:#fff;opacity:.85}
+.road span.last{opacity:1;box-shadow:0 0 0 2px var(--surface),0 0 0 4px var(--text)}
+.streamgrid{display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px}
+@media(min-width:640px){.streamgrid{grid-template-columns:1fr 1fr}}
+.streamcard{border-radius:var(--radius);background:var(--surface);padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
+.streamcard.alerting{border:2px solid var(--alert)}
+.stickybar{position:sticky;bottom:8px;z-index:20;margin-top:16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-radius:var(--radius);background:var(--surface);padding:12px;box-shadow:0 8px 24px rgba(0,0,0,.16)}
+.msg{font-size:14px;font-weight:700;margin-top:10px;line-height:1.6}
+.ok{color:var(--good)}.err{color:var(--alert)}
+svg.chart{display:block;margin:0 auto;width:100%;max-width:672px}
+.ratiobar{position:relative;margin-top:4px;display:flex;height:16px;overflow:hidden;border-radius:999px}
+.ratiobar .mid{position:absolute;left:50%;top:0;height:100%;width:1px;background:var(--surface);opacity:.8}
+.anchorrow{margin-top:16px;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.anchorrow .t{margin-right:4px;font-size:14px;font-weight:700;color:var(--dim)}
+.anchorrow button{border:0;border-radius:999px;background:var(--surface);padding:6px 16px;font-size:14px;font-weight:700;color:var(--dim);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+section.anchor{scroll-margin-top:80px}
+h2.big{margin-top:32px;font-size:18px;font-weight:900}
+.gamehead{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-top:24px}
+.gamehead h2{font-size:18px;font-weight:900;margin:0}
+.errbox{margin-top:8px;border-radius:var(--radius);background:var(--alert-bg);padding:8px 12px;font-size:14px;color:var(--alert)}
+.center{text-align:center;padding:64px 0;color:var(--dim)}
+</style></head><body><main>
+<div class="head">
+<p id="head-sub">16 種大小單雙 · 通知門檻每人可在通知設定自訂 · 後台每 2 分鐘刷新（即時監控頁每 60 秒）· 時間皆台北時間</p>
+<div class="right"><span class="status" id="head-status" role="status"></span>
+<button type="button" class="btn" id="btn-refresh">立即刷新</button></div>
 </div>
-
-<form class="card hidden" id="me-form">
-<b>通知條件</b>
-<label class="chk"><input type="checkbox" id="f-enabled">開啟我的通知</label>
-<div class="row">
-<div><label>門檻（連幾期，下限 7）</label><select id="f-threshold"></select></div>
-<div><label>每日上限</label><input id="f-cap" type="number" min="1" max="200"></div>
-</div>
-<label class="chk"><input type="checkbox" id="f-same">連續一樣</label>
-<label class="chk"><input type="checkbox" id="f-alt">連續交替</label>
-<label class="chk"><input type="checkbox" id="f-continue">達門檻後每期都通知（關閉＝只通知首次觸發）</label>
-<label class="chk"><input type="checkbox" id="f-strategy">策略訊號（模擬，追打上限 6 手，僅模擬不下注）</label>
-<div><label>策略觸發門檻</label><select id="f-strategyN"></select></div>
-<label>要盯的種別（全不勾＝全部 16 種）</label>
-<div class="streams" id="f-streams"></div>
-
-<b style="display:block;margin-top:18px">串接自己的管道</b>
-<div class="meta">密鑰只填在自己這頁、存伺服器、畫面只顯示遮罩尾碼。填完先儲存，再按測試通知，收到才算完成。</div>
-
-<label class="chk"><input type="checkbox" id="c-discord-on">Discord（自己的 webhook）</label>
-<input id="c-discord-webhook" type="password" placeholder="https://discord.com/api/webhooks/…" autocomplete="off">
-<div class="meta" id="st-discord"></div><button type="button" class="btn alt" data-test="discord">測試 Discord</button>
-
-<label class="chk"><input type="checkbox" id="c-line-on">LINE（自己官方帳號 userId＋token）</label>
-<div class="meta">LINE push 約 200 則/月免費額度，延續通知會耗額度，請斟酌門檻。</div>
-<input id="c-line-userId" type="password" placeholder="userId（U 開頭 33 碼）" autocomplete="off">
-<input id="c-line-token" type="password" placeholder="channel access token" autocomplete="off" style="margin-top:8px">
-<div class="meta" id="st-line"></div><button type="button" class="btn alt" data-test="line">測試 LINE</button>
-
-<label class="chk"><input type="checkbox" id="c-telegram-on">Telegram（自己的 chat，可用共用 bot 或自己的 bot）</label>
-<div class="meta" id="tg-hint"></div>
-<input id="c-telegram-chatId" type="password" placeholder="chat_id（數字）" autocomplete="off">
-<input id="c-telegram-botToken" type="password" placeholder="自己的 bot token（選填，留空用共用 bot）" autocomplete="off" style="margin-top:8px">
-<div class="meta" id="st-telegram"></div><button type="button" class="btn alt" data-test="telegram">測試 Telegram</button>
-
-<label class="chk"><input type="checkbox" id="c-whatsapp-on">WhatsApp（自己號碼＋CallMeBot apikey）</label>
-<div class="meta">CallMeBot 為第三方免費服務，穩定性不保證。</div>
-<input id="c-whatsapp-phone" type="password" placeholder="國碼＋號碼，例 +8869xxxxxxxx" autocomplete="off">
-<input id="c-whatsapp-apikey" type="password" placeholder="CallMeBot apikey" autocomplete="off" style="margin-top:8px">
-<div class="meta" id="st-whatsapp"></div><button type="button" class="btn alt" data-test="whatsapp">測試 WhatsApp</button>
-
-<div><button type="submit" class="btn">儲存我的設定</button>
-<button type="button" class="btn alt" id="btn-link">複製我的個人連結</button>
-<button type="button" class="btn danger" id="btn-delete">刪除我的設定</button></div>
-<div class="msg" id="me-msg"></div>
-</form>
-</section>
-
-<footer id="footer"><b style="color:#e8eef7;font-size:16px">警語聲明與著作財產權</b>
-<p><b>警語聲明</b>：本網站僅供 18 歲以上使用者統計與娛樂參考。開獎每期獨立，回測顯示連續開出同方向不改變下一期機率，無正期望規律；本站不提供下注建議、不代下單、不連結博彩網站。請理性娛樂、量力而為，未滿 18 歲請勿使用。</p>
-<p>資料來源為公開開獎資訊彙整，僅供參考，可能有延遲或錯誤，以官方開獎為準。</p>
-<p>© 2026 彩球監測通知站。網站原創內容（版面、統計呈現、文字）之著作財產權屬本站所有，未經授權不得重製、改作、散布或作商業使用；開獎號碼與遊戲名稱之權利屬原權利人。</p>
-</footer></div>
+<p class="warncard" role="note" aria-label="警語"><b>18+ 警語</b>未滿 18 歲請勿使用。本站僅供開獎資料監測、統計與模擬，不提供投注或下單服務；每期開獎獨立隨機，過去連續與回測結果不代表未來，任何策略均不保證獲利。 <button type="button" id="btn-disclaimer">完整聲明</button></p>
+<nav class="tabs" aria-label="儀表板分頁" id="tabs"></nav>
+<div id="view-live"></div>
+<div id="view-stats" class="hidden"></div>
+<div id="view-analysis" class="hidden"></div>
+<div id="view-notify" class="hidden"></div>
+<div id="view-health" class="hidden"></div>
+<footer id="disclaimer">
+<h2>警語聲明與著作財產權</h2>
+<ul>
+<li><strong>年齡與法規：</strong>未滿 18 歲請勿使用本站。使用者應遵守所在地相關法規；本站不鼓勵任何博彩行為。</li>
+<li><strong>本站性質：</strong>本站僅彙整公開開獎資料，提供監測、統計、回測、模擬與條件通知，不經營博彩，不接受投注、下單或代下注，也不提供保證獲利或投資建議。通知與策略訊號僅為資料條件觸發的提示，不構成投注建議。</li>
+<li><strong>風險警語：</strong>每期開獎均為獨立隨機事件，過去的連續、交替與回測勝率不代表未來結果，連續多期也不代表下一期較容易反轉；倍投與追打可能快速放大虧損甚至爆倉。請自行評估並量力而為，切勿借貸或投入無法承受損失的資金。如博彩已影響生活或財務，請停止並尋求專業協助。</li>
+<li><strong>資料正確性：</strong>開獎資料來自公開開獎頁彙整，可能延遲、缺期或有誤，開獎倒數亦為估算；實際結果以各遊戲官方公告為準，使用前請自行核對。因依賴本站資料所生之損失，由使用者自行承擔。</li>
+<li><strong>著作財產權：</strong>本站程式、介面版面、文字、圖表及統計整理成果之著作財產權，歸本站權利人所有。未經事前書面同意，不得重製、改作、散布、公開傳輸、公開播送或作商業利用；本站內容僅供個人瀏覽與非商業學習研究。</li>
+<li><strong>第三方權利：</strong>開獎號碼等事實資料，以及各遊戲、業者名稱與商標，歸原權利人所有。本站與相關彩券、遊戲或博彩業者無隸屬、合作或背書關係。</li>
+</ul>
+<p style="margin-top:12px;font-size:14px;font-weight:700">© <span id="year"></span> 彩球監測通知站．著作權所有，保留一切權利。</p>
+<div style="margin-top:16px;text-align:center"><button type="button" class="linkbtn" id="btn-health">健康檢查</button></div>
+</footer>
+</main>
 <script>
-const $=id=>document.getElementById(id);
-const CATALOG=${JSON.stringify(STREAM_CATALOG)};
-let botUsername=null;
-function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function load(){
-  try{
-    const r=await fetch('/api/state'); const s=await r.json();
-    botUsername=s.bot_username;
-    $('upd').textContent=s.updated_at?('更新於 '+s.updated_at.replace('T',' ').slice(0,16)+' 台北'):'尚無資料';
-    $('tg-hint').innerHTML=botUsername?('共用 bot：<a href="https://t.me/'+esc(botUsername)+'">@'+esc(botUsername)+'</a>，先對它傳 /start，再填你的 chat_id。'):'共用 bot 尚未設定，請填自己的 bot token＋chat_id。';
-    const all=CATALOG.map(([id,name])=>{const st=(s.streams||{})[id]||{};return{name:st.name||name,len:Math.max(st.same||0,st.alt||0),same:st.same||0,alt:st.alt||0,last:st.last}}).sort((a,b)=>b.len-a.len);
-    const kpi=[['通知中（連7+）',all.filter(x=>x.len>=7).length],['接近門檻（連6）',all.filter(x=>x.len===6).length],['目前最長 streak',(all[0]?.len||0)+' 期'],['資料更新',(s.updated_at||'—').replace('T',' ').slice(5,16)]];
-    $('kpi').innerHTML=kpi.map(([k,v])=>'<div class="card" style="margin:0"><div class="meta">'+k+'</div><div class="big">'+esc(v)+'</div></div>').join('');
-    $('sorted').innerHTML=all.map(x=>'<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #22314e"><span>'+esc(x.name)+'・最新 '+esc(x.last)+'</span><b class="'+(x.len>=7?'warn':'')+'">'+x.len+'/7</b></div>').join('');
-    const gn={oregon:'Oregon Keno',taiwan:'台灣賓果賓果',greece:'希臘基諾彩',canada_w:'加拿大西部基諾彩',slovakia:'斯洛伐克基諾彩'};
-    $('games').innerHTML=Object.entries(s.latest||{}).map(([k,v])=>'<div style="padding:5px 0;border-bottom:1px solid #22314e">'+esc(gn[k]||k)+'・期號 '+esc(v.period)+(v.time?'・'+esc(String(v.time).slice(0,5)):'')+(v.super!=null?'・超級/BullsEye '+esc(v.super):'')+'<br>'+esc((v.numbers||[]).join(' '))+'</div>').join('')||'尚無資料';
-    const g=$('grid'); g.innerHTML='';
-    for(const [id,name] of CATALOG){
-      const st=(s.streams||{})[id]||{name,same:0,alt:0,last:'—',recent:[]};
-      const len=Math.max(st.same||0,st.alt||0);
-      const pct=st.stats100?.pct||{}; const vals=Object.entries(pct);
-      const d=document.createElement('div'); d.className='card'; d.style.marginBottom='0';
-      d.innerHTML='<b>'+esc(st.name||name)+'</b><div class="big '+(len>=7?'warn':'')+'">'+len+' 期</div>'+
-        '<div class="meta">連續一樣 '+(st.same||0)+'・交替 '+(st.alt||0)+'・最新 '+esc(st.last)+'</div>'+
-        (vals.length?'<div class="bar">'+vals.map(([k,v],i)=>'<i style="width:'+Number(v)+'%;background:'+(i?'#8fb3e8':'#1a56db')+'"></i>').join('')+'</div>'+
-        '<div class="meta">近100期 '+vals.map(([k,v])=>esc(k)+' '+Number(v)+'%').join('／')+'</div>':'')+
-        '<div class="meta">近15期 '+esc((st.recent||[]).join(' '))+'</div>';
-      g.appendChild(d);
-    }
-    const rows=CATALOG.map(([id,name])=>{const st=(s.streams||{})[id]||{};const p=st.stats300?.pct||{};
-      return '<tr><td>'+esc(st.name||name)+'</td><td>'+Object.entries(p).map(([k,v])=>esc(k)+' '+Number(v)+'%').join('／')+'</td><td>'+(st.stats300?.longest_same??'—')+'</td><td>'+(st.stats300?.longest_alt??'—')+'</td><td>'+(st.history_n??'—')+'</td></tr>'}).join('');
-    $('stats-body').innerHTML='<table class="table"><tr><th>種別</th><th>近300期分布</th><th>最長一樣</th><th>最長交替</th><th>樣本期數</th></tr>'+rows+'</table>';
-    const bt=s.backtest||{};
-    const brows=[5,6,7,8,9].map(n=>{const b=bt[n]||{};
-      return '<tr><td>連 '+n+' 期</td><td>'+(b.same?.reversal_pct??'—')+'%（'+(b.same?.triggers??0)+' 次）</td><td>'+(b.alt?.reversal_pct??'—')+'%（'+(b.alt?.triggers??0)+' 次）</td></tr>'}).join('');
-    $('analysis-body').innerHTML='<table class="table"><tr><th>門檻</th><th>連續一樣後反轉</th><th>連續交替後反轉</th></tr>'+brows+'</table><div class="meta" style="margin-top:8px">每期獨立，連期不改變下一期機率；反轉率接近 50%，回測顯示無正期望規律，任何策略均不保證獲利。</div>';
-  }catch(e){ $('upd').textContent='載入失敗，稍後自動重試'; }
+const CATALOG = ${JSON.stringify(STREAM_CATALOG)};
+const GAMES = ${JSON.stringify(GAMES_META)};
+const VARIANTS = [["flat1","平注單發",1],["flat_chase5","平注追打≤5手",5],["mart3","倍投≤3手",3],["mart4","倍投≤4手",4],["mart5","倍投≤5手",5],["mart6","倍投≤6手",6]];
+const LENGTHS = [3,4,5,6,7,8,9];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const num = x => Number(x || 0).toLocaleString("zh-TW", { maximumFractionDigits: 2 });
+const signed = x => (x > 0 ? "+" : "") + num(x);
+const compactN = n => n >= 10000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : num(n);
+function fmtTime(iso) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei",
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 }
-function show(tab){
-  for(const t of ['live','stats','analysis','me']){
-    $('view-'+t).classList.toggle('hidden',tab!==t);
-    $('tab-'+t).classList.toggle('on',tab===t);
+function valueColor(v) {
+  return v === "大" ? "var(--big)" : v === "小" ? "var(--small)" :
+         v === "單" ? "var(--odd)" : v === "雙" ? "var(--even)" : "var(--dim)";
+}
+const OPP = { "大": "小", "小": "大", "單": "雙", "雙": "單" };
+function wilson(part, n) {
+  if (!n) return null;
+  const z = 1.96, p = part / n, d = 1 + z * z / n;
+  const c = (p + z * z / (2 * n)) / d;
+  const h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d;
+  return [Math.max(0, (c - h) * 100), Math.min(100, (c + h) * 100)];
+}
+// cell = [decided, reversal, continuation, tie]
+const cellN = c => (c ? c[0] : 0);
+const cellRev = c => (c ? c[1] : 0);
+const pctOf = (part, n) => n > 0 ? (part / n * 100).toFixed(1) + "%" : "—";
+function ciText(c) {
+  const ci = wilson(cellRev(c), cellN(c));
+  return ci ? ci[0].toFixed(0) + "–" + ci[1].toFixed(0) + "%" : "—";
+}
+function ball(v, size) {
+  return '<span class="ball ' + (size || "") + '" style="background:' + valueColor(v) + '">' + esc(v || "和") + "</span>";
+}
+function progress(v, max, alert, warn) {
+  const color = alert ? "var(--alert)" : warn ? "var(--odd)" : "var(--accent)";
+  return '<div class="progress" aria-hidden="true"><i style="width:' +
+    Math.min(100, max ? v / max * 100 : 0) + "%;background:" + color + '"></i></div>';
+}
+function revBar(c) {
+  const n = cellN(c), ci = wilson(cellRev(c), n);
+  return '<div class="revbar" aria-hidden="true">' +
+    (ci ? '<div class="ci" style="left:' + ci[0] + "%;width:" + Math.max(1, ci[1] - ci[0]) + '%"></div>' : "") +
+    '<div class="mid"></div>' +
+    (n ? '<div class="pt" style="left:' + (cellRev(c) / n * 100) + '%"></div>' : "") + "</div>";
+}
+function card(title, sub, body, id) {
+  return '<section class="card"' + (id ? ' id="' + id + '"' : "") + ">" +
+    (title ? "<h2>" + esc(title) + (sub ? '<span class="sub">' + esc(sub) + "</span>" : "") + "</h2>" : "") +
+    body + "</section>";
+}
+function kpi(label, value, note, tone) {
+  return '<div class="kpi"><p class="l">' + esc(label) + '</p><p class="v"' +
+    (tone ? ' style="color:' + tone + '"' : "") + ">" + esc(value) + "</p>" +
+    (note ? '<p class="n">' + esc(note) + "</p>" : "") + "</div>";
+}
+function seg(label, options, value, attr) {
+  return '<div class="seg" role="group" aria-label="' + esc(label) + '">' +
+    options.map(([k, t]) => '<button type="button" aria-pressed="' + (String(k) === String(value)) +
+      '" class="' + (String(k) === String(value) ? "on" : "") + '" data-' + attr + '="' + esc(k) + '">' +
+      esc(t) + "</button>").join("") + "</div>";
+}
+function chip(label, sub, on, attr, val) {
+  return '<button type="button" aria-pressed="' + !!on + '" aria-label="' + esc(label) +
+    '" class="chip' + (on ? " on" : "") + '" data-' + attr + '="' + esc(val ?? label) + '">' +
+    (on ? "✓ " : "") + esc(label) + (sub ? '<span class="s">' + esc(sub) + "</span>" : "") + "</button>";
+}
+function curveSvg(points) {
+  if (!points || points.length < 2) return "";
+  const min = Math.min(...points), max = Math.max(...points), span = max - min || 1;
+  const W = 400, H = 170, padL = 52, padR = 14, padT = 16, padB = 24;
+  const x = i => padL + i / (points.length - 1) * (W - padL - padR);
+  const y = v => padT + (1 - (v - min) / span) * (H - padT - padB);
+  const pts = points.map((v, i) => x(i).toFixed(1) + "," + y(v).toFixed(1)).join(" ");
+  const last = points[points.length - 1], first = points[0];
+  const stroke = last >= first ? "var(--good)" : "var(--bad)";
+  let h = '<svg viewBox="0 0 ' + W + " " + H + '" class="chart" role="img" aria-label="資金曲線，起點 ' +
+    signed(first) + "，終點 " + signed(last) + "，最低 " + signed(min) + "，最高 " + signed(max) + '">';
+  for (const t of [max, (max + min) / 2, min]) {
+    h += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y(t) + '" y2="' + y(t) +
+      '" stroke="var(--border)"/><text x="' + (padL - 5) + '" y="' + (y(t) + 4) +
+      '" text-anchor="end" font-size="11" fill="var(--dim)">' + num(Math.round(t)) + "</text>";
   }
+  if (min < 0 && max > 0)
+    h += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y(0) + '" y2="' + y(0) +
+      '" stroke="var(--dim)" stroke-dasharray="4 3"/>';
+  h += '<polygon points="' + x(0) + "," + y(first) + " " + pts + " " + x(points.length - 1) + "," +
+    (H - padB) + " " + x(0) + "," + (H - padB) + '" fill="' + stroke + '" opacity="0.12"/>';
+  h += '<polyline points="' + pts + '" fill="none" stroke="' + stroke +
+    '" stroke-width="2.5" stroke-linejoin="round"/>';
+  h += '<circle cx="' + x(points.length - 1) + '" cy="' + y(last) + '" r="4" fill="' + stroke + '"/>';
+  h += '<text x="' + x(points.length - 1) + '" y="' + Math.max(12, y(last) - 8) +
+    '" text-anchor="end" font-size="12" font-weight="bold" fill="' + stroke + '">' +
+    signed(Math.round(last * 100) / 100) + "</text>";
+  h += '<text x="' + padL + '" y="' + (H - 6) + '" font-size="11" fill="var(--dim)">第 1 次觸發</text>';
+  h += '<text x="' + (W - padR) + '" y="' + (H - 6) +
+    '" text-anchor="end" font-size="11" fill="var(--dim)">第 ' + num(points.length) + " 次</text></svg>";
+  return h;
 }
-for(const t of ['live','stats','analysis','me']) $('tab-'+t).onclick=()=>show(t);
-$('btn-refresh').onclick=()=>load();
-for(const sel of ['f-threshold','f-strategyN'])
-  for(let n=7;n<=12;n++){const o=document.createElement('option');o.value=n;o.textContent='連 '+n+' 期';$(sel).appendChild(o)}
-$('f-streams').innerHTML=CATALOG.map(([id,name])=>
-  '<label class="chk"><input type="checkbox" class="f-stream" value="'+id+'">'+esc(name)+'</label>').join('');
+function revRateChart(cells, modeWord, selectedLen) {
+  const data = cells.map((c, i) => ({ len: LENGTHS[i], c,
+    pct: cellN(c) ? cellRev(c) / cellN(c) * 100 : null, ci: wilson(cellRev(c), cellN(c)) }))
+    .filter(d => d.pct !== null && d.ci);
+  if (data.length < 2) return '<p class="meta" style="margin-top:12px">樣本不足，尚無折線圖。</p>';
+  let lo = Math.min(50, ...data.map(d => d.ci[0])), hi = Math.max(50, ...data.map(d => d.ci[1]));
+  const pad = Math.max(1.5, (hi - lo) * 0.18);
+  lo = Math.max(0, Math.floor((lo - pad) * 2) / 2);
+  hi = Math.min(100, Math.ceil((hi + pad) * 2) / 2);
+  if (hi - lo < 6) { lo = Math.max(0, lo - (6 - (hi - lo)) / 2); hi = lo + 6; }
+  const W = 400, H = 230, padL = 40, padR = 14, padT = 22, padB = 38;
+  const x = i => padL + i / (data.length - 1) * (W - padL - padR);
+  const y = v => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
+  const line = data.map((d, i) => x(i).toFixed(1) + "," + y(d.pct).toFixed(1)).join(" ");
+  const band = data.map((d, i) => x(i).toFixed(1) + "," + y(d.ci[1]).toFixed(1)).join(" ") + " " +
+    [...data].reverse().map((d, i) => x(data.length - 1 - i).toFixed(1) + "," + y(d.ci[0]).toFixed(1)).join(" ");
+  let h = '<svg viewBox="0 0 ' + W + " " + H + '" class="chart" role="img" aria-label="' +
+    esc(modeWord) + '反轉率折線圖，灰藍帶為 95% 信賴區間，虛線為 50%">';
+  for (const t of [lo, lo + (hi - lo) / 2, hi]) {
+    h += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y(t) + '" y2="' + y(t) +
+      '" stroke="var(--border)"/><text x="' + (padL - 5) + '" y="' + (y(t) + 4) +
+      '" text-anchor="end" font-size="11" fill="var(--dim)">' + t.toFixed(0) + "%</text>";
+  }
+  h += '<polygon points="' + band + '" fill="var(--accent)" opacity="0.16"/>';
+  h += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y(50) + '" y2="' + y(50) +
+    '" stroke="var(--alert)" stroke-width="1.2" stroke-dasharray="5 4"/>';
+  h += '<text x="' + (W - padR) + '" y="' + (y(50) - 5) +
+    '" text-anchor="end" font-size="11" fill="var(--alert)">50%（擲硬幣）</text>';
+  h += '<polyline points="' + line + '" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round"/>';
+  data.forEach((d, i) => {
+    h += '<circle cx="' + x(i) + '" cy="' + y(d.pct) + '" r="' + (d.len === selectedLen ? 6 : 4) +
+      '" fill="var(--surface)" stroke="var(--accent)" stroke-width="' +
+      (d.len === selectedLen ? 3.5 : 2.5) + '" style="cursor:pointer" data-btlen="' + d.len +
+      '"><title>連 ' + d.len + " 期：反轉 " + d.pct.toFixed(1) + "%（CI " + ciText(d.c) +
+      "），樣本 " + num(cellN(d.c)) + "</title></circle>";
+    h += '<text x="' + x(i) + '" y="' + Math.max(12, y(d.pct) - 11) +
+      '" text-anchor="middle" font-size="11.5" font-weight="bold" fill="var(--text)">' +
+      d.pct.toFixed(1) + "</text>";
+    h += '<text x="' + x(i) + '" y="' + (H - 20) + '" text-anchor="middle" font-size="11.5" fill="var(--text)">連' + d.len + "</text>";
+    h += '<text x="' + x(i) + '" y="' + (H - 6) + '" text-anchor="middle" font-size="10" fill="var(--dim)">n=' + compactN(cellN(d.c)) + "</text>";
+  });
+  return h + "</svg>";
+}
+function ratioBars(totals) {
+  return [["大", "小"], ["單", "雙"]].map(([a, b]) => {
+    const na = totals[a] || 0, nb = totals[b] || 0, total = na + nb;
+    const pa = total ? na / total * 100 : 50;
+    return '<div style="margin-top:12px"><div class="flex" style="font-size:14px">' +
+      '<span style="font-weight:900;color:' + valueColor(a) + '">' + a + " " + pa.toFixed(2) + "%</span>" +
+      '<span class="small">' + num(na) + ' 次</span><span class="small ml-auto">' + num(nb) + " 次</span>" +
+      '<span style="font-weight:900;color:' + valueColor(b) + '">' + b + " " + (100 - pa).toFixed(2) + "%</span></div>" +
+      '<div class="ratiobar" role="img" aria-label="' + a + " " + pa.toFixed(2) + "%（" + num(na) +
+      " 次），" + b + " " + (100 - pa).toFixed(2) + "%（" + num(nb) + " 次），樣本 " + num(total) + '">' +
+      '<div style="width:' + pa + "%;background:" + valueColor(a) + '"></div>' +
+      '<div style="width:' + (100 - pa) + "%;background:" + valueColor(b) + '"></div>' +
+      '<div class="mid"></div></div></div>';
+  }).join("");
+}
+function streakDist(cells, modeWord, selectedLen, clickable) {
+  const data = cells.map((c, i) => ({ len: LENGTHS[i], n: cellN(c) }));
+  const maxN = Math.max(...data.map(d => d.n), 1);
+  const W = 400, H = 200, padL = 14, padR = 14, padT = 24, padB = 34;
+  const slot = (W - padL - padR) / data.length, barW = Math.min(38, slot * 0.62);
+  const bh = n => n > 0 ? Math.max(3, Math.log10(n + 1) / Math.log10(maxN + 1) * (H - padT - padB)) : 0;
+  let h = '<svg viewBox="0 0 ' + W + " " + H + '" class="chart" role="img" aria-label="' +
+    esc(modeWord) + ' streak 分布（對數刻度）">';
+  h += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + (H - padB) + '" y2="' + (H - padB) +
+    '" stroke="var(--border)" stroke-width="1.5"/>';
+  data.forEach((d, i) => {
+    const cx = padL + slot * i + slot / 2, height = bh(d.n);
+    h += '<rect x="' + (cx - barW / 2) + '" y="' + (H - padB - height) + '" width="' + barW +
+      '" height="' + height + '" rx="4" fill="var(--accent)" opacity="' +
+      (selectedLen === undefined ? 0.85 : d.len === selectedLen ? 1 : 0.45) + '"' +
+      (clickable ? ' style="cursor:pointer" data-btlen="' + d.len + '"' : "") +
+      "><title>" + esc(modeWord) + "連 " + d.len + " 期：" + num(d.n) + " 次</title></rect>";
+    h += '<text x="' + cx + '" y="' + (H - padB - height - 6) +
+      '" text-anchor="middle" font-size="11" font-weight="bold" fill="var(--text)">' + compactN(d.n) + "</text>";
+    h += '<text x="' + cx + '" y="' + (H - 18) + '" text-anchor="middle" font-size="11.5" fill="var(--text)">連' + d.len + "</text>";
+    h += '<text x="' + cx + '" y="' + (H - 4) + '" text-anchor="middle" font-size="10" fill="var(--dim)">期</text>';
+  });
+  return h + "</svg>";
+}
 
-const codeKey='keno-personal-code';
-let code=new URLSearchParams(location.search).get('code')||localStorage.getItem(codeKey)||'';
-if(code) localStorage.setItem(codeKey,code);
-async function api(path,opts={}){
-  const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json','X-Personal-Code':code,...(opts.headers||{})}});
-  const body=await r.json().catch(()=>({}));
-  return {status:r.status,body};
+// ---- 全域狀態 ----
+let S = null;            // /api/state（live）
+let A = null;            // /api/analysis（懶載）
+let profile = null;      // 個人設定（publicProfile）
+let botUsername = null;
+let tab = "live";
+let monitorFilter = "all";
+const statsSel = { scope: "today", streakMode: "same" };
+const btSel = { scopeMode: "time", days: 183, periods: 1000, mode: "same", len: 5, customMsg: "" };
+const stratSel = { n: 5, variant: "flat1", payout: "1.95" };
+const simSel = { base: "100", bankroll: "10000", payout: "1.95", entryN: 5, cap: 6, scope: "merged" };
+function mySettings() {
+  return profile?.settings || { threshold: 7, nearThreshold: 6, modeSame: true, modeAlt: true,
+    strategyEnabled: false, strategyN: 7, strategyVariant: "mart6", streamModes: {} };
 }
-function fillForm(p){
-  const s=p.settings;
-  $('f-enabled').checked=s.enabled; $('f-threshold').value=s.threshold; $('f-cap').value=s.dailyCap;
-  $('f-same').checked=s.modeSame; $('f-alt').checked=s.modeAlt; $('f-continue').checked=s.continueNotify;
-  $('f-strategy').checked=s.strategyEnabled; $('f-strategyN').value=s.strategyN;
-  document.querySelectorAll('.f-stream').forEach(cb=>cb.checked=!!(s.streams&&s.streams.includes(cb.value)));
-  for(const name of ['discord','line','telegram','whatsapp']){
-    const c=p.channels[name];
-    $('c-'+name+'-on').checked=c.enabled;
-    const st=c.status?((c.status.ok?'上次送出成功':'上次失敗：'+(c.status.error||''))+'（'+String(c.status.at||'').slice(0,16).replace('T',' ')+'）'):'尚未測試';
-    $('st-'+name).textContent=(c.configured?'已串接（遮罩 '+Object.values(c.masked).filter(Boolean).join(' / ')+'）・':'未串接・')+st;
+function streamMode(id) { return mySettings().streamModes?.[id] || "both"; }
+function displayEnabled(id) { const m = streamMode(id); return m === "both" || m === "display"; }
+function notifyEnabled(id) { const m = streamMode(id); return m === "both" || m === "notify"; }
+function streamOf(id) {
+  const st = (S?.streams || {})[id] || {};
+  const name = st.name || (CATALOG.find(([x]) => x === id) || [])[1] || id;
+  const same = st.same || 0, alt = st.alt || 0;
+  const cfg = mySettings();
+  const alert = notifyEnabled(id) &&
+    ((cfg.modeSame && same >= cfg.threshold) || (cfg.modeAlt && alt >= cfg.threshold));
+  const length = cfg.modeSame && same >= cfg.threshold ? same : alt;
+  let signal = null;
+  if (cfg.strategyEnabled && same >= cfg.strategyN && st.last) {
+    const cap = (VARIANTS.find(([v]) => v === cfg.strategyVariant) || [])[2] || 6;
+    const hand = same - cfg.strategyN + 1;
+    signal = { hand, cap, capped: hand > cap, direction: OPP[st.last], streak: same };
   }
-  $('me-start').classList.add('hidden'); $('me-form').classList.remove('hidden');
+  return { id, name, game: id.split(".")[0], same, alt, last: st.last || null,
+           recent: st.recent || [], history_n: st.history_n || 0,
+           stats100: st.stats100, stats300: st.stats300,
+           alert, length, signal, best: Math.max(same, alt) };
 }
-async function loadMe(){
-  if(!code) return;
-  const {status,body}=await api('/api/me');
-  if(status===200) fillForm(body.profile);
-  else $('start-msg').innerHTML='<span class="err">個人碼無效或設定已刪除，請重新建立。</span>';
+const allStreams = () => CATALOG.map(([id]) => streamOf(id));
+function gameMeta(id) { return GAMES.find(g => g.id === id); }
+function latestOf(gid) {
+  const l = (S?.latest || {})[gid];
+  if (!l) return null;
+  const numbers = l.numbers || [];
+  return { period: l.period, time: /^\d{1,2}:\d{2}$/.test(l.time || "") ? l.time : "",
+           numbers, sum: numbers.reduce((a, b) => a + b, 0), superNum: l.super ?? null };
 }
-$('btn-create').onclick=async()=>{
-  const {status,body}=await api('/api/me/create',{method:'POST',body:'{}'});
-  if(status===200){ code=body.code; localStorage.setItem(codeKey,code); fillForm(body.profile);
-    $('me-msg').innerHTML='<span class="ok">建立完成，預設連 7 期。請按「複製我的個人連結」存好，換手機靠它找回。</span>'; }
-  else $('start-msg').innerHTML='<span class="err">建立失敗：'+esc(body.error||status)+'</span>';
+function sumLabels(sum) {
+  if (sum === 810) return ["和", "和"];
+  return [sum > 810 ? "大" : "小", sum % 2 ? "單" : "雙"];
+}
+function superLabels(n) { return [n >= 41 ? "大" : "小", n % 2 ? "單" : "雙"]; }
+function colored(v) { return '<b style="color:' + valueColor(v) + '">' + esc(v) + "</b>"; }
+
+// ---- 即時監控 ----
+let countdownTimer = null;
+function countdownSec(g) {
+  const intervalMs = g.intervalMin * 60000, now = Date.now();
+  const l = latestOf(g.id), m = /^(\d{1,2}):(\d{2})$/.exec(l?.time || "");
+  if (m) {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei",
+      year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(now));
+    const get = t => Number(parts.find(x => x.type === t)?.value || 0);
+    const midnight = Date.UTC(get("year"), get("month") - 1, get("day")) - 8 * 3600000;
+    let latestEpoch = midnight + (Number(m[1]) * 60 + Number(m[2])) * 60000;
+    if (latestEpoch > now + intervalMs) latestEpoch -= 24 * 3600000;
+    let next = latestEpoch + intervalMs;
+    while (next <= now) next += intervalMs;
+    return Math.ceil((next - now) / 1000);
+  }
+  const base = S?.updated_at ? new Date(S.updated_at).getTime() : now;
+  const elapsed = Math.max(0, now - base);
+  return Math.ceil((intervalMs - elapsed % intervalMs) / 1000);
+}
+const fmtCountdown = sec => String(Math.floor(sec / 60)).padStart(2, "0") + ":" +
+  String(sec % 60).padStart(2, "0");
+function renderLive() {
+  const el = $("view-live");
+  if (!S || !Object.keys(S.streams || {}).length) {
+    el.innerHTML = '<div class="card" style="text-align:center;padding:40px 16px">' +
+      '<p style="font-weight:700;margin:0">尚無監測資料</p>' +
+      '<p class="meta">collector 尚未推送或推送中斷，資料進來後這裡會自動顯示 16 種即時監控。通知設定仍可先建立。</p>' +
+      '<button type="button" class="btn" data-act="refresh">重新載入</button></div>';
+    return;
+  }
+  const cfg = mySettings(), TH = cfg.threshold, NEAR = cfg.nearThreshold;
+  const ranked = allStreams().sort((a, b) => b.best - a.best);
+  const displayed = ranked.filter(s => displayEnabled(s.id));
+  const alerting = ranked.filter(s => s.alert);
+  const near = displayed.filter(s => !s.alert && notifyEnabled(s.id) && s.best >= NEAR);
+  const top = displayed[0];
+  let h = '<div class="kpis">' +
+    kpi("通知中（連" + TH + "+）", alerting.length + " 種",
+        alerting.length ? alerting.map(s => s.name + " " + s.length + "期").join("、") : "目前沒有",
+        alerting.length ? "var(--alert)" : null) +
+    kpi("接近 " + TH + " 期警示（≥" + NEAR + "）", near.length + " 種",
+        near.length ? near.map(s => s.name + " " + s.best + "期").join("、") : "目前沒有",
+        near.length ? "var(--bad)" : null) +
+    kpi("目前最長 streak", top ? top.best + " 期" : "—",
+        top ? top.name + " " + (top.same >= top.alt ? "連續" + (top.last || "和") : "連續交替")
+            : "目前沒有設為顯示的種別") +
+    kpi("資料更新", S.updated_at ? fmtTime(S.updated_at) : "—", "本頁每 60 秒自動刷新開獎") +
+    "</div>";
+  // 策略訊號卡
+  const stratN = cfg.strategyN, variantLabel =
+    (VARIANTS.find(([v]) => v === cfg.strategyVariant) || [])[1] || "";
+  const signals = ranked.filter(s => s.signal);
+  let sigBody;
+  if (!cfg.strategyEnabled)
+    sigBody = '<p class="meta" style="margin-top:8px">策略訊號目前關閉。到「通知設定」開啟後，任一種連到 ' +
+      stratN + " 期一樣會在這裡顯示進場／追打訊號（僅模擬，不下注）。</p>";
+  else if (!signals.length)
+    sigBody = '<p class="meta" style="margin-top:8px">目前沒有種別連到 ' + stratN + " 期，暫無進場訊號。</p>";
+  else
+    sigBody = '<ul class="rows">' + signals.map(s => {
+      const sig = s.signal;
+      return '<li class="flex" style="font-size:14px">' + ball(sig.direction, "sm") +
+        '<span style="font-weight:700">' + esc(s.name) + '</span><span class="meta">連' +
+        esc(s.last) + " " + sig.streak + ' 期</span><span class="ml-auto" style="font-weight:900;color:' +
+        (sig.capped ? "var(--dim)" : "var(--accent)") + '">' +
+        (sig.capped ? "已追滿 " + sig.cap + " 手"
+          : sig.hand === 1 ? "進場押" + sig.direction
+          : "追打第 " + sig.hand + "/" + sig.cap + " 手押" + sig.direction) + "</span></li>";
+    }).join("") + "</ul>";
+  h += card("策略訊號", "連 " + stratN + " 期押反邊進場 · " + variantLabel, sigBody);
+  // 5 遊戲最新期號
+  const gamesBody = '<ul class="rows">' + GAMES.map(g => {
+    const l = latestOf(g.id), err = (S.errors || {})[g.id];
+    let line;
+    if (l) {
+      const [sv, pv] = sumLabels(l.sum);
+      line = '<span>期號 <b>' + esc(l.period) + "</b>" +
+        (l.time ? ' <span class="meta">· ' + esc(l.time) + "</span>" : "") + "</span>" +
+        '<span class="ml-auto">總和 <b>' + l.sum + "</b> " + colored(sv) + "·" + colored(pv) +
+        (l.superNum !== null && g.superLabel
+          ? "  " + esc(g.superLabel) + " <b>" + String(l.superNum).padStart(2, "0") + "</b> " +
+            colored(superLabels(l.superNum)[0]) + "·" + colored(superLabels(l.superNum)[1]) : "") +
+        "</span>";
+    } else line = '<span class="meta">尚無資料</span>';
+    const sec = countdownSec(g);
+    const nextClock = new Date(Date.now() + sec * 1000).toLocaleTimeString("zh-TW",
+      { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false });
+    return '<li style="font-size:14px"><div class="flex" style="align-items:baseline">' +
+      '<span style="font-weight:700">' + esc(g.name) + "</span>" + line + "</div>" +
+      '<p class="small" style="margin:4px 0 0">下期開獎倒數（估算） <b style="font-size:14px;color:var(--text)" data-countdown="' +
+      g.id + '">' + fmtCountdown(sec) + "</b>（約 " + nextClock + "，每 " + g.intervalMin +
+      " 分鐘一期，到時自動刷新）</p>" +
+      (err ? '<p class="small" style="color:var(--alert);margin:4px 0 0">這次抓取失敗（' + esc(err) + "），顯示上次資料</p>" : "") +
+      "</li>";
+  }).join("") + '</ul><button type="button" class="btn" data-act="refresh" style="margin-top:12px">即時刷新</button>';
+  h += card("5 遊戲最新期號", null, gamesBody);
+  // streak 排行
+  let rankBody;
+  if (!displayed.length)
+    rankBody = '<p class="meta" style="margin-top:8px">目前沒有設為顯示的種別（只通知的仍會通知並進通知紀錄），到通知設定可調整每種模式。</p>';
+  else
+    rankBody = '<ul class="rows">' + displayed.map(s => {
+      const warn = !s.alert && notifyEnabled(s.id) && s.best >= NEAR;
+      return '<li class="flex" style="align-items:center;gap:12px' +
+        (s.alert ? ";background:var(--alert-bg);border-radius:8px;padding-left:8px;padding-right:8px" : "") + '">' +
+        ball(s.last) + '<div style="min-width:0;flex:1"><p style="margin:0;font-size:14px;font-weight:700;line-height:1.45">' +
+        esc(s.name) +
+        (s.alert ? '<span class="badge alert">通知中 ' + s.length + " 期</span>" : "") +
+        (warn ? '<span class="badge near">接近 ' + TH + " 期</span>" : "") +
+        (s.signal && !s.signal.capped
+          ? '<span class="badge strat">策略' + (s.signal.hand === 1 ? "進場" : "追打第" + s.signal.hand + "手") +
+            "押" + esc(s.signal.direction) + "</span>" : "") +
+        (!notifyEnabled(s.id) ? '<span class="badge dim">只顯示不通知</span>' : "") +
+        '</p><p class="small" style="margin:0">連續' + esc(s.last || "和") + " " + s.same +
+        " 期 · 連續交替 " + s.alt + ' 期</p><div style="margin-top:6px">' +
+        progress(s.best, TH, s.alert, warn) + "</div></div>" +
+        '<span style="flex:none;font-size:18px;font-weight:900' +
+        (s.alert ? ";color:var(--alert)" : warn ? ";color:var(--odd)" : "") + '">' + s.best +
+        '<span style="font-size:14px;font-weight:400;color:var(--dim)">/' + TH + "</span></span></li>";
+    }).join("") + "</ul>";
+  h += card(displayed.length + " 種目前 streak",
+            "依最長排序 · 紅色通知中 · 橘色接近警示 · 只通知/都不不顯示", rankBody);
+  // 監測卡摺疊
+  h += '<details style="margin-top:16px" id="monitor-details"><summary class="card" style="margin-top:0;font-size:16px">監測卡' +
+    '<span style="margin-left:8px;font-size:14px;font-weight:400;color:var(--dim)">16 種卡片、通知紀錄、判定與來源（點開展開）</span></summary>' +
+    '<div id="monitor-body"></div></details>';
+  el.innerHTML = h;
+  renderMonitor();
+  clearInterval(countdownTimer);
+  countdownTimer = setInterval(() => {
+    document.querySelectorAll("[data-countdown]").forEach(node => {
+      const g = gameMeta(node.dataset.countdown);
+      if (g) node.textContent = fmtCountdown(countdownSec(g));
+    });
+  }, 1000);
+}
+function streamCard(s) {
+  const cfg = mySettings(), TH = cfg.threshold, NEAR = cfg.nearThreshold;
+  const warn = !s.alert && notifyEnabled(s.id) && s.best >= NEAR;
+  const metricLabel = s.name.replace(/^.*?\s/, "");
+  const winRow = (w, label) => {
+    if (!w) return "";
+    const counts = w.counts || {};
+    const parts = Object.entries(counts).filter(([k]) => k !== "和")
+      .map(([k, v]) => '<span><b style="color:' + valueColor(k) + '">' + esc(k) + "</b> " + v +
+        "（" + (w.n ? Math.round(v / w.n * 100) : 0) + "%）</span>").join(" ");
+    return '<p class="flex" style="margin:6px 0 0;font-size:14px"><span style="font-weight:700">' +
+      label + (w.n < w.window ? "（" + w.n + "）" : "") + "</span>" + parts +
+      (counts["和"] ? '<span class="meta">和 ' + counts["和"] + "</span>" : "") +
+      '<span class="small ml-auto">最長 連' + esc(w.longest_same_val || "—") + " " +
+      (w.longest_same ?? "—") + " · 交替 " + (w.longest_alt ?? "—") + "</span></p>";
+  };
+  return '<article class="streamcard' + (s.alert ? " alerting" : "") + '" aria-label="' + esc(s.name) + '">' +
+    '<div class="flex" style="align-items:flex-start;gap:12px">' + ball(s.last, "lg") +
+    '<div style="min-width:0;flex:1"><h3 style="margin:0;font-weight:900;font-size:16px">' + esc(metricLabel) +
+    (s.alert ? '<span class="badge alert">通知中 ' +
+      (s.same >= s.alt ? "連續" + esc(s.last) : "連續交替") + " " + s.length + " 期</span>" : "") +
+    (s.signal && !s.signal.capped
+      ? '<span class="badge strat">策略' + (s.signal.hand === 1 ? "進場" : "追打第" + s.signal.hand + "手") +
+        "押" + esc(s.signal.direction) + "</span>" : "") +
+    (!notifyEnabled(s.id) ? '<span class="badge dim">只顯示不通知</span>' : "") + "</h3>" +
+    '<p class="meta" style="margin:2px 0 0">' +
+    (s.last ? '連續<b style="color:' + valueColor(s.last) + '"> ' + esc(s.last) + " " + s.same +
+      ' 期</b> · 交替 <b style="color:var(--text)">' + s.alt + "</b> 期"
+      : "最新一期和（總和 810），連續中斷") + "</p>" +
+    '<div style="margin-top:8px">' + progress(s.best, TH, s.alert, warn) + "</div></div>" +
+    '<span style="flex:none;font-size:18px;font-weight:900">' + s.best +
+    '<span style="font-size:14px;font-weight:400;color:var(--dim)">/' + TH + "</span></span></div>" +
+    '<div style="margin-top:12px">' + winRow(s.stats100, "近 100 期") + winRow(s.stats300, "近 300 期") + "</div>" +
+    '<div class="road" aria-label="' + esc(s.name) + " 近 " + s.recent.length + ' 期路單（舊到新）">' +
+    (s.recent.length ? s.recent.map((v, i) =>
+      '<span class="' + (i === s.recent.length - 1 ? "last" : "") + '" style="background:' +
+      valueColor(v) + '">' + esc(v || "和") + "</span>").join("")
+      : '<span class="meta" style="background:none;color:var(--dim);width:auto">尚無資料</span>') +
+    "</div></article>";
+}
+function renderMonitor() {
+  const el = $("monitor-body");
+  if (!el || !S) return;
+  const cfg = mySettings(), TH = cfg.threshold, NEAR = cfg.nearThreshold;
+  const streams = allStreams();
+  const alerting = streams.filter(s => s.alert);
+  const displayCount = streams.filter(s => displayEnabled(s.id)).length;
+  const nearCount = streams.filter(s => displayEnabled(s.id) && notifyEnabled(s.id) && s.best >= NEAR).length;
+  const strategyCount = streams.filter(s => s.signal).length;
+  const visible = gid => streams.filter(s => {
+    if (s.game !== gid) return false;
+    if (monitorFilter === "alert") return s.alert;
+    if (monitorFilter === "strategy") return !!s.signal;
+    if (!displayEnabled(s.id)) return false;
+    if (monitorFilter === "near") return notifyEnabled(s.id) && s.best >= NEAR;
+    return true;
+  });
+  const options = [["all", "顯示中 " + displayCount + " 種"],
+                   ["alert", "通知中 " + alerting.length],
+                   ["near", "接近（≥" + NEAR + " 期）" + nearCount]];
+  if (cfg.strategyEnabled) options.push(["strategy", "策略訊號 " + strategyCount]);
+  let h = '<div style="margin-top:16px">' + seg("篩選種別", options, monitorFilter, "mfilter") + "</div>";
+  let anyVisible = false;
+  for (const g of GAMES) {
+    const list = visible(g.id);
+    if (monitorFilter !== "all" && !list.length) continue;
+    anyVisible = true;
+    const l = latestOf(g.id), err = (S.errors || {})[g.id];
+    const cov = (S.coverage || {})[g.id] || {};
+    h += '<section aria-label="' + esc(g.name) + '"><div class="gamehead"><h2>' + esc(g.name) + "</h2>" +
+      '<span class="meta">每 ' + g.intervalMin + " 分鐘一期</span>" +
+      (l ? '<span class="meta">最新期號 ' + esc(l.period) + (l.time ? " · " + esc(l.time) : "") + "</span>" : "") +
+      '<span class="small ml-auto">已累積 ' + num(cov.history_n || 0) + " 期（≈" +
+      (cov.approx_days ?? "—") + ' 天） · <a href="' + esc(g.sourceUrl) +
+      '" target="_blank" rel="noreferrer" style="color:inherit">' + esc(g.sourceName) + "</a></span></div>";
+    if (err) h += '<p class="errbox">' + esc(g.name) + " 這次抓取失敗（" + esc(err) + "），以下為上次資料。</p>";
+    if (l) {
+      const [sv, pv] = sumLabels(l.sum);
+      h += '<div class="card" style="margin-top:12px"><div class="numballs" aria-label="' +
+        esc(g.name) + ' 最新開獎號碼">' +
+        l.numbers.map(n => '<span class="numball' +
+          (l.superNum !== null && n === l.superNum ? " super" : "") + '">' +
+          String(n).padStart(2, "0") + "</span>").join("") + "</div>" +
+        '<p style="margin:12px 0 0;font-size:14px">總和 <b style="font-size:16px">' + l.sum + "</b> " +
+        colored(sv) + "·" + colored(pv) +
+        (l.superNum !== null && g.superLabel
+          ? "   " + esc(g.superLabel) + ' <b style="font-size:16px">' +
+            String(l.superNum).padStart(2, "0") + "</b> " + colored(superLabels(l.superNum)[0]) +
+            "·" + colored(superLabels(l.superNum)[1]) + ' <span class="meta">（紅圈）</span>' : "") +
+        "</p></div>";
+    } else {
+      h += '<p class="card meta" style="margin-top:12px">尚無開獎資料，按「立即刷新」抓取。</p>';
+    }
+    if (!list.length) {
+      h += '<p class="meta" style="margin-top:12px">本遊戲的種別已設為只通知或都不，不顯示卡片（到通知設定可改）。</p>';
+    } else {
+      const open = monitorFilter !== "all" || list.some(s => s.alert);
+      h += '<details style="margin-top:12px"' + (open ? " open" : "") +
+        '><summary class="meta" style="font-weight:700">' + list.length +
+        " 種卡片（目前連續、近 100／300 期、路單）</summary>" +
+        '<div class="streamgrid">' + list.map(streamCard).join("") + "</div></details>";
+    }
+    h += "</section>";
+  }
+  if (monitorFilter !== "all" && !anyVisible) {
+    h += '<p class="center">' + (monitorFilter === "alert" ? "目前沒有通知中的種別。"
+      : monitorFilter === "strategy" ? "目前沒有策略訊號。"
+      : "目前沒有連到 " + NEAR + " 期以上的種別。") + "</p>";
+  }
+  // 通知紀錄（個人）
+  const deliveries = profile?.deliveries || [];
+  h += card(null, null,
+    '<details><summary style="font-size:16px">通知紀錄</summary>' +
+    (deliveries.length
+      ? '<ul class="rows">' + deliveries.map(d =>
+          '<li class="flex" style="font-size:14px">' + ball(d.last, "sm") +
+          '<span style="font-weight:700">' + esc(d.name) + '</span><span style="color:var(--alert)">' +
+          esc(d.mode) + (d.length ? " " + d.length + " 期" : "") + '</span><span class="meta">期號 ' +
+          esc(d.period) + '</span><span class="meta ml-auto">' + fmtTime(d.at) + "</span></li>").join("") + "</ul>"
+      : '<p class="meta" style="margin-top:8px">' +
+        (profile ? "尚無通知紀錄。任一種連到 " + TH + " 期一樣或交替時會出現在這裡，延續每期各記一筆直到中斷。"
+                 : "建立「我的通知」後，達你的門檻的通知會記在這裡。") + "</p>") +
+    "</details>");
+  h += card(null, null,
+    '<details><summary style="font-size:16px">判定與來源</summary>' +
+    '<div class="meta" style="margin-top:8px">' +
+    "<p>判定：總和 &gt;810 大、&lt;810 小、=810 和（大小與單雙皆中斷）；超級獎號／BullsEye 01–40 小、41–80 大；單雙看奇偶。連續 " +
+    TH + " 期一樣或連續 " + TH + " 期交替就通知，之後每期延續就持續通知，直到中斷。每 2 分鐘自動刷新開獎。</p>" +
+    "<p>歷史保留半年：希臘來源可逐日回溯（實測至少 2 年）已回補半年；其餘遊戲來源一次給約 100 期（加拿大約 10 期）、日期查詢只給當日最後 20 期，無法回補連續歷史，靠每 2 分鐘刷新累積，一週／一個月／3 個月／半年統計與回測隨覆蓋補滿（進度見統計頁）。</p>" +
+    "<p>開獎資料來自公開開獎頁（各遊戲標示於即時監控下方監測卡）。本頁只做統計監測與模擬計算，不下注。</p>" +
+    "</div></details>");
+  el.innerHTML = h;
+}
+
+// ---- 統計 ----
+function ratioTotals(streamStats) {
+  const totals = { "大": 0, "小": 0, "單": 0, "雙": 0 };
+  for (const id of Object.keys(streamStats || {})) {
+    const counts = streamStats[id]?.counts || {};
+    for (const v of Object.keys(totals)) totals[v] += counts[v] || 0;
+  }
+  return totals;
+}
+function gameCountBars(rows) {
+  const max = Math.max(...rows.map(r => r.count), 1);
+  return '<ul class="rows" style="margin-top:8px">' + rows.map(r =>
+    '<li style="border:0;padding:6px 0"><div class="flex" style="font-size:14px;align-items:baseline">' +
+    '<span style="font-weight:700">' + esc(r.name) + '</span><span class="ml-auto" style="font-weight:900">' +
+    num(r.count) + ' 期</span>' + (r.note ? '<span class="small">' + esc(r.note) + "</span>" : "") + "</div>" +
+    '<div style="margin-top:4px;height:12px;overflow:hidden;border-radius:999px;background:var(--surface-alt)" role="img" aria-label="' +
+    esc(r.name) + " " + num(r.count) + ' 期"><div style="height:100%;border-radius:999px;background:var(--accent);width:' +
+    (r.count / max * 100) + '%"></div></div></li>').join("") + "</ul>";
+}
+function streamStatsList(streamStats, label) {
+  const ids = CATALOG.map(([id]) => id).filter(id => streamStats?.[id]);
+  if (!ids.length) return "";
+  return '<details style="margin-top:16px"><summary style="font-size:14px">16 種明細 · ' +
+    esc(label) + '次數比例與最長連續</summary><ul class="rows">' + ids.map(id => {
+      const st = streamStats[id], name = streamOf(id).name;
+      const counts = Object.entries(st.counts || {}).filter(([k]) => k !== "和");
+      return '<li><div class="flex" style="font-size:14px;align-items:baseline">' +
+        '<span style="font-weight:700">' + esc(name) + '</span><span class="meta">' + esc(label) +
+        " " + num(st.n) + ' 期</span><span class="small ml-auto">最長 連' +
+        esc(st.longest_same_val || "—") + " " + (st.longest_same ?? "—") + " · 交替 " +
+        (st.longest_alt ?? "—") + ((st.counts?.["和"]) ? " · 和 " + st.counts["和"] : "") + "</span></div>" +
+        '<div style="margin-top:6px;display:flex;height:10px;overflow:hidden;border-radius:999px;background:var(--surface-alt)" aria-hidden="true">' +
+        counts.map(([k, v]) => '<div style="width:' + (st.n ? v / st.n * 100 : 0) +
+          "%;background:" + valueColor(k) + '"></div>').join("") + "</div>" +
+        '<p class="small" style="margin:4px 0 0">' +
+        counts.map(([k, v]) => esc(k) + " " + num(v) + " 次（" + pctOf(v, st.n) + "）").join(" · ") +
+        "</p></li>";
+    }).join("") + "</ul></details>";
+}
+function renderStats() {
+  const el = $("view-stats");
+  const today = S?.today;
+  const windows = A?.windows || [];
+  const scope = statsSel.scope;
+  const win = scope === "today" ? null : windows.find(w => w.days === scope);
+  const label = scope === "today" ? "當日" : (win?.label || "");
+  const streamStats = scope === "today" ? today?.streamStats : win?.streamStats;
+  const [, tm = "", td = ""] = (today?.date || "").split("-");
+  let h = "";
+  if (!today && !windows.length) {
+    h += '<div class="card" style="text-align:center;padding:40px 16px"><p style="font-weight:700;margin:0">尚無統計資料</p>' +
+      '<p class="meta">collector 尚未推送彙總，資料進來後這裡會顯示當日／一週／一個月統計。</p></div>';
+  } else {
+    const totals = ratioTotals(streamStats);
+    const gameRows = scope === "today"
+      ? (today?.games || []).map(g => ({ name: g.name, count: g.count,
+          note: g.count > 0 ? (g.estimated ? "約 · " : "") + g.firstTime + "–" + g.lastTime
+                            : "當日尚無開獎" }))
+      : GAMES.map(g => {
+          const ids = CATALOG.map(([id]) => id).filter(id => id.startsWith(g.id + "."));
+          const count = Math.max(0, ...ids.map(id => streamStats?.[id]?.n || 0));
+          return { name: g.name, count, note: "已累積" };
+        });
+    const streakCells = scope === "today"
+      ? (statsSel.streakMode === "same" ? today?.streakSame : today?.streakAlt) || []
+      : (statsSel.streakMode === "same" ? win?.combinedSame : win?.combinedAlt) || [];
+    const computedAt = scope === "today" ? today?.computedAt : A?.computed_at;
+    h += card(scope === "today" ? "當日統計 · 16 種" : "期間統計 · 16 種",
+      scope === "today" ? "台北日期 " + Number(tm) + "/" + Number(td) + " 00:00 起 · 次數比例與最長連續"
+                        : "次數比例與最長連續",
+      '<div style="margin-top:12px">' +
+      seg("統計期間", [["today", "當日"], [7, "一週"], [30, "一個月"]], scope, "statscope") + "</div>" +
+      '<div class="grid2" style="margin-top:16px"><div><h3 class="sec">' + esc(label) + "大小／單雙比例</h3>" +
+      ratioBars(totals) +
+      '<p class="small" style="margin-top:8px">樣本：大小 ' + num(totals["大"] + totals["小"]) +
+      " 次、單雙 " + num(totals["單"] + totals["雙"]) +
+      " 次（不含和；16 種合併計數，同遊戲相關、非獨立樣本）。中線為 50%。</p></div>" +
+      '<div><h3 class="sec">' + esc(label) + "各遊戲期數</h3>" + gameCountBars(gameRows) +
+      '<p class="small" style="margin-top:8px">' +
+      (scope === "today"
+        ? "當日以台北日期 00:00 起算、隨開獎即時累計；加拿大無開獎時間，期數以抓取時刻估算（約）。歷史未累積滿當日的遊戲只算已抓到的期數。"
+        : "覆蓋未滿 " + esc(label) + " 的遊戲只算已累積期數，隨刷新補滿。") + "</p></div></div>" +
+      '<div style="margin-top:24px"><div class="flex"><h3 class="sec">' + esc(label) + " streak 分布</h3>" +
+      seg("streak 分布模式", [["same", "連續一樣"], ["alt", "連續交替"]], statsSel.streakMode, "streakmode") +
+      "</div>" + streakDist(streakCells, statsSel.streakMode === "same" ? "連續一樣" : "連續交替") +
+      '<p class="small" style="margin-top:4px">連到 L 期且下一期可判定的事件數（對數刻度；與回測同一事件定義' +
+      (scope === "today" ? "，跨午夜的連續只算當日內的部分" : "") + "）。樣本由連 3 期 " +
+      num(cellN(streakCells[0])) + " 次遞減到連 9 期 " + num(cellN(streakCells[streakCells.length - 1])) +
+      " 次 · 來源：公開開獎頁彙整 · 計算於 " + fmtTime(computedAt) + "（台北）</p></div>" +
+      streamStatsList(streamStats, label) +
+      '<p class="small" style="margin-top:12px">近 100／300 期統計在即時監控下方監測卡上；連期反轉率與策略回測在分析分頁。</p>');
+  }
+  // 覆蓋
+  const covRows = GAMES.map(g => {
+    const c = (S?.coverage || {})[g.id] || {};
+    const days = c.approx_days ?? 0;
+    return '<li style="border:0;padding:8px 0"><div class="flex" style="font-size:14px;align-items:baseline">' +
+      '<span style="font-weight:700">' + esc(g.name) + "</span><span>" + num(c.history_n || 0) +
+      " 期 ≈ " + days + ' 天<span class="meta"> / 183 天</span></span>' +
+      '<span class="small ml-auto">來源' + esc(g.sourceOnce) + " · " + esc(g.sourceDepth) + "</span></div>" +
+      '<div style="margin-top:6px">' + progress(days, 183, false, false) + "</div></li>";
+  }).join("");
+  h += card("數據能提供多久 · 目前覆蓋", "歷史保留半年",
+    '<ul class="rows" style="margin-top:12px">' + covRows + "</ul>" +
+    '<p class="small" style="margin-top:12px">覆蓋未滿的期間只用已累積期數，合併數字目前以已補滿半年的希臘為主；其餘遊戲隨每 2 分鐘刷新累積，一週／一個月統計與 3 個月／半年回測依序補滿。回測是歷史頻率，不代表下一期機率。</p>');
+  el.innerHTML = h;
+}
+
+// ---- 分析 ----
+function renderAnalysis() {
+  const el = $("view-analysis");
+  const sources = [...new Set(GAMES.map(g => g.sourceName))].join("／");
+  let h = '<div class="anchorrow" role="group" aria-label="分析段落"><span class="t">分析</span>' +
+    [["analysis-backtest", "回測"], ["analysis-strategy", "策略"], ["analysis-simulator", "模擬"]]
+      .map(([id, t]) => '<button type="button" data-jump="' + id + '">' + t + "</button>").join("") +
+    '<span class="small">連期押反邊：先看回測，再看策略，最後模擬下單</span></div>' +
+    '<p class="small" style="margin-top:8px">資料來源：公開開獎頁彙整（' + esc(sources) +
+    "）· 開獎更新於 " + fmtTime(S?.updated_at) + "（台北）· 回測計算於 " +
+    fmtTime(A?.computed_at) + " · 圖表皆標樣本數，CI 為 Wilson 95% 信賴區間</p>";
+  if (!A) {
+    h += '<div class="card" style="text-align:center;padding:40px 16px"><p style="font-weight:700;margin:0">尚無分析資料</p>' +
+      '<p class="meta">collector 尚未推送回測／策略／模擬彙總，資料進來後這裡會自動顯示。</p></div>';
+    el.innerHTML = h;
+    return;
+  }
+  h += '<section id="analysis-backtest" aria-label="回測" class="anchor">' + backtestHtml() + "</section>";
+  h += '<section id="analysis-strategy" aria-label="策略" class="anchor"><h2 class="big">策略</h2>' +
+    strategyHtml() + "</section>";
+  h += '<section id="analysis-simulator" aria-label="模擬" class="anchor"><h2 class="big">模擬</h2>' +
+    simulatorHtml() + "</section>";
+  el.innerHTML = h;
+}
+function currentBtWindow() {
+  if (!A) return null;
+  return btSel.scopeMode === "time"
+    ? (A.windows.find(w => w.days === btSel.days) || A.windows[A.windows.length - 1])
+    : (A.periodWindows || []).find(w => w.periods === btSel.periods);
+}
+function backtestHtml() {
+  const win = currentBtWindow();
+  const modeWord = btSel.mode === "same" ? "連續一樣" : "連續交替";
+  const combined = win ? (btSel.mode === "same" ? win.combinedSame : win.combinedAlt) : [];
+  const li = LENGTHS.indexOf(btSel.len);
+  let controls = '<div class="flex" style="margin-top:12px;align-items:center">' +
+    seg("回測範圍方式", [["time", "依期間"], ["periods", "依期數"]], btSel.scopeMode, "btscope") +
+    (btSel.scopeMode === "time"
+      ? seg("回測期間", A.windows.map(w => [w.days, w.label]), btSel.days, "btdays")
+      : seg("回測期數", (A.periodWindows || []).map(w => [w.periods, "近 " + num(w.periods) + " 期"]),
+            btSel.periods, "btperiods")) +
+    seg("回測模式", [["same", "連續一樣"], ["alt", "連續交替"]], btSel.mode, "btmode") + "</div>";
+  if (btSel.scopeMode === "periods") {
+    controls += '<form id="bt-custom" class="flex" style="margin-top:10px;align-items:center">' +
+      '<label for="bt-custom-periods" style="font-size:14px;font-weight:700">自訂期數</label>' +
+      '<input id="bt-custom-periods" aria-label="自訂回測期數" inputmode="numeric" placeholder="50–150,000" ' +
+      'style="width:144px" type="text">' +
+      '<button type="submit" class="btn alt">套用期數</button>' +
+      '<span class="small">每種各取最近 N 期，歷史未滿只算已累積（網頁版由 collector 預算快選檔位，自訂值若與快選相同直接套用）</span>' +
+      (btSel.customMsg ? '<span role="alert" style="font-size:14px;font-weight:700;color:var(--alert)">' +
+        esc(btSel.customMsg) + "</span>" : "") + "</form>";
+  }
+  let body = '<p class="meta" style="margin-top:4px">連續一樣（或交替）剛好連到 L 期時看下一期：反轉、延續或和（總和 810，中斷不算反轉）。藍點是反轉率、灰帶 95% 信賴區間、中線 50%——灰帶跨中線就是和擲硬幣分不出來。</p>' +
+    controls;
+  if (!win) {
+    body += '<p class="center">此範圍尚無回測資料。</p>';
+    return card("連幾期，下一期反轉率", "16 種合併", body);
+  }
+  body += '<div style="margin-top:16px">' + revRateChart(combined, modeWord, btSel.len) +
+    '<p class="small" style="text-align:center;margin-top:4px">' + modeWord +
+    "反轉率折線＋95% CI 區間 · " + esc(win.label) +
+    " · 16 種合併 · 樣本 n 見各點下方 · 來源：公開開獎頁彙整 · 計算於 " +
+    fmtTime(A.computed_at) + "（台北）· 點圖上的點切換下方明細期數</p></div>";
+  body += '<div class="tblwrap"><table><thead><tr><th style="padding-left:12px">' + modeWord +
+    '</th><th>樣本</th><th>下一期反轉</th><th class="hide-sm">95%CI</th><th style="padding-right:12px">延續</th></tr></thead><tbody>' +
+    combined.map((c, i) => {
+      const L = LENGTHS[i];
+      return '<tr class="clickable' + (L === btSel.len ? " sel" : "") + '" data-btrow="' + L + '">' +
+        '<td style="white-space:nowrap;padding-left:12px;font-weight:900">' +
+        '<button type="button" aria-pressed="' + (L === btSel.len) + '" aria-label="看連 ' + L +
+        " 期方向別與個別，樣本 " + cellN(c) + "，反轉率 " + pctOf(cellRev(c), cellN(c)) +
+        '" data-btlen="' + L + '" style="background:none;border:0;font-weight:900;color:var(--text);padding:0">連 ' +
+        L + " 期</button></td><td>" + num(cellN(c)) + '</td><td style="min-width:112px">' +
+        '<span style="font-weight:900">' + pctOf(cellRev(c), cellN(c)) + "</span>" +
+        (c[3] > 0 ? '<span class="small" style="margin-left:4px">和 ' + c[3] + "</span>" : "") +
+        '<div style="margin-top:4px">' + revBar(c) + '</div></td><td class="hide-sm meta" style="white-space:nowrap">' +
+        ciText(c) + '</td><td style="padding-right:12px">' + pctOf(c[2], cellN(c)) + "</td></tr>";
+    }).join("") + "</tbody></table></div>" +
+    '<p class="small" style="margin-top:8px">點任一列，下方方向別與 16 種個別切到該期數（目前連 ' + btSel.len + " 期）。</p>";
+  let h = card("連幾期，下一期反轉率",
+    "16 種合併 · " + win.label + " · 更新於 " + fmtTime(A.computed_at), body);
+  if (btSel.mode === "same") {
+    h += card("長大／長小／長單／長雙 · 連 " + btSel.len + " 期反轉", null,
+      '<div class="grid24" style="margin-top:12px">' +
+      ["大", "小", "單", "雙"].map(v => {
+        const c = win.byDir?.[v]?.[li] || [0, 0, 0, 0];
+        return '<div class="altbox"><p class="flex" style="margin:0;font-weight:900;gap:6px">' +
+          ball(v, "sm") + "長" + v + "連 " + btSel.len + '</p><p style="margin:8px 0 0;font-size:24px;font-weight:900;line-height:1">' +
+          pctOf(cellRev(c), cellN(c)) + '</p><div style="margin-top:8px">' + revBar(c) + "</div>" +
+          '<p class="small" style="margin-top:6px">樣本 ' + num(cellN(c)) + " · CI " + ciText(c) + "</p></div>";
+      }).join("") + "</div>");
+  }
+  const totals = ratioTotals(win.streamStats);
+  h += card("分布與比例", win.label + " · 16 種合併",
+    '<div class="grid2" style="margin-top:12px"><div><h3 class="sec">大小／單雙比例</h3>' +
+    ratioBars(totals) +
+    '<p class="small" style="margin-top:8px">樣本：大小 ' + num(totals["大"] + totals["小"]) +
+    " 次、單雙 " + num(totals["單"] + totals["雙"]) +
+    " 次（不含和；16 種合併計數，同遊戲大小/單雙相關、非獨立樣本）。中線為 50%。</p></div>" +
+    '<div><h3 class="sec">' + modeWord + " streak 分布</h3>" +
+    streakDist(combined, modeWord, btSel.len, true) +
+    '<p class="small" style="margin-top:4px">連到 L 期且下一期可判定的事件數（對數刻度，長龍稀有才看得見尾端；深色為目前選的連 ' +
+    btSel.len + " 期，點長條可切換）。樣本由連 3 期 " + num(cellN(combined[0])) +
+    " 次遞減到連 9 期 " + num(cellN(combined[combined.length - 1])) + " 次。</p></div></div>" +
+    '<p class="small" style="margin-top:12px">來源：公開開獎頁彙整 · ' + esc(win.label) +
+    " · 計算於 " + fmtTime(A.computed_at) + "（台北）</p>");
+  // 16 種個別
+  const per = btSel.mode === "same" ? win.perStreamSame : win.perStreamAlt;
+  const rows = CATALOG.map(([id]) => ({ id, name: streamOf(id).name,
+      c: per?.[id]?.[li] || [0, 0, 0, 0], stat: win.streamStats?.[id] }))
+    .sort((a, b) => (cellN(b.c) ? cellRev(b.c) / cellN(b.c) : -1) -
+                    (cellN(a.c) ? cellRev(a.c) / cellN(a.c) : -1));
+  h += card(null, null,
+    '<details><summary style="font-size:16px">16 種個別 · ' + esc(win.label) + " · " +
+    modeWord + "連 " + btSel.len + ' 期</summary><ul class="rows">' +
+    rows.map(r => '<li><div class="flex" style="font-size:14px;align-items:baseline">' +
+      '<span style="font-weight:700">' + esc(r.name) + '</span><span style="font-weight:900">反轉 ' +
+      pctOf(cellRev(r.c), cellN(r.c)) + '</span><span class="meta">樣本 ' + num(cellN(r.c)) +
+      " · CI " + ciText(r.c) + "</span>" +
+      (r.stat ? '<span class="small ml-auto">' + esc(win.label) + " " + num(r.stat.n) + " 期 · " +
+        Object.entries(r.stat.counts || {}).filter(([k]) => k !== "和")
+          .map(([k, v]) => esc(k) + " " + pctOf(v, r.stat.n)).join(" / ") +
+        (r.stat.counts?.["和"] ? " / 和 " + r.stat.counts["和"] : "") +
+        " · 最長 連" + esc(r.stat.longest_same_val || "—") + " " + (r.stat.longest_same ?? "—") +
+        " · 交替 " + (r.stat.longest_alt ?? "—") + "</span>" : "") +
+      '</div><div style="margin-top:6px">' + revBar(r.c) + "</div></li>").join("") +
+    "</ul></details>");
+  return h;
+}
+// 策略摘要陣列序（同 push_state.py）：[episodes,settled,open,winPct,theory,
+// wagered,pnl,roi,dd,maxConsec,worst,sessClosed,sl,tp,curve]
+function stratSummary(n, variant, payout) {
+  return A?.strategy?.merged?.[n]?.[variant]?.[payout] || null;
+}
+function strategyHtml() {
+  const { n, variant, payout } = stratSel;
+  let h = '<div class="kpis">' +
+    kpi("結論", "無正期望打法", "每期獨立，連龍不改變下一期機率") +
+    kpi("損益兩平賠率", "2.00", "總賠率含本金；總和押單 1.9912／押雙 2.0089（和退款）") +
+    kpi("賠率 1.95 的 EV", "-2.5%", "每單位注額；倍投不改 EV，只改分布", "var(--bad)") +
+    kpi("倍投的代價", "-15 / -31 / -63", "≤4／≤5／≤6 手追滿全輸的單位數") + "</div>";
+  const rows = LENGTHS.map(x => {
+    const s = stratSummary(x, variant, payout);
+    if (!s) return '<tr><td style="padding-left:12px;font-weight:900">連 ' + x +
+      '</td><td colspan="5" class="meta">樣本不足</td></tr>';
+    return '<tr class="' + (x === n ? "sel" : "") + '"><td style="white-space:nowrap;padding-left:12px;font-weight:900">連 ' +
+      x + " 期</td><td>" + num(s[1]) + '</td><td style="white-space:nowrap"><b>' +
+      (s[3] !== null ? s[3] + "%" : "—") + '</b><span class="small" style="margin-left:4px">理論 ' +
+      s[4] + '%</span></td><td style="font-weight:700;color:' +
+      (s[6] >= 0 ? "var(--good)" : "var(--bad)") + '">' + signed(s[6]) +
+      '</td><td class="hide-sm">' + (s[7] !== null ? signed(s[7]) + "%" : "—") +
+      '</td><td class="hide-md meta" style="padding-right:12px">回撤 ' + num(s[8]) + "</td></tr>";
+  }).join("");
+  const sel = stratSummary(n, variant, payout);
+  let detail = "";
+  if (sel) {
+    detail = '<div class="flex" style="margin-top:12px;align-items:center"><span style="font-size:14px;font-weight:700">看連幾期明細</span>' +
+      seg("進場門檻", LENGTHS.map(x => [x, "連" + x]), n, "stratn") + "</div>" +
+      '<div class="altbox" style="margin-top:12px"><p class="meta" style="margin:0">連 ' + n +
+      " 期 · 觸發 " + num(sel[0]) + " 次（未結算 " + sel[2] + " 不進損益）· 總注額 " + num(sel[5]) +
+      " 單位 · 最差單次 " + signed(sel[10]) + " · 最大連輸 " + sel[9] +
+      " 注 · 停損/停利分段（-20/+10）關閉 " + sel[11] + " 段（停損 " + sel[12] +
+      "／停利 " + sel[13] + "，只切分不改 EV）</p>" +
+      '<div style="margin-top:8px">' + curveSvg(sel[14]) + "</div>" +
+      '<p class="small">資金曲線（累計損益，單位注 = 1）· 結算樣本 ' + num(sel[1]) +
+      " 次 · 來源：公開開獎頁彙整 · 計算於 " + fmtTime(A.computed_at) +
+      "（台北）。episode 串接（非即時曝險，同時觸發會疊加），虛線為損益 0，回撤僅供量級參考。</p></div>";
+  }
+  const dirCards = ["長大押反邊", "長小押反邊", "長單押反邊", "長雙押反邊"].map(label => {
+    const s = A.strategy.direction?.[label]?.[n]?.[variant]?.[payout];
+    const v = label[1];
+    return '<div class="altbox" style="font-size:14px"><p class="flex" style="margin:0;font-weight:900;gap:6px">' +
+      ball(v, "sm") + esc(label) + '</p><p style="margin:6px 0 0">勝率 <b>' +
+      (s && s[1] !== null ? s[1] + "%" : "—") + "</b> · 結算 " + num(s?.[0] || 0) + "</p>" +
+      '<p style="margin:0;font-weight:700;color:' + ((s?.[2] || 0) >= 0 ? "var(--good)" : "var(--bad)") +
+      '">損益 ' + signed(s?.[2] || 0) + " 單位</p></div>";
+  }).join("");
+  const perRows = CATALOG.map(([id]) => {
+    const p = A.strategy.per_stream?.[id];
+    const s = p?.by_n?.[n]?.[variant]?.[payout];
+    return '<li class="flex" style="font-size:14px"><span style="font-weight:700">' +
+      esc(p?.name || streamOf(id).name) + '</span><span class="meta">結算 ' + num(s?.[0] || 0) +
+      " · 勝率 " + (s && s[1] !== null ? s[1] + "%" : "—") + '</span>' +
+      '<span class="ml-auto" style="font-weight:700;color:' +
+      ((s?.[2] || 0) >= 0 ? "var(--good)" : "var(--bad)") + '">' + signed(s?.[2] || 0) +
+      " 單位</span></li>";
+  }).join("");
+  h += card("策略回測 · 連 N 期押反邊", "單位注 = 1 · 16 種合併",
+    '<div class="flex" style="margin-top:12px">' +
+    seg("總賠率", [["1.95", "賠率 1.95"], ["2.0", "賠率 2.00"]], payout, "stratpayout") +
+    seg("打法", VARIANTS.map(([id, label]) => [id, label]), variant, "stratvariant") + "</div>" +
+    '<div class="tblwrap"><table><thead><tr><th style="padding-left:12px">進場</th><th>結算</th>' +
+    '<th>episode 勝率</th><th>損益（單位）</th><th class="hide-sm">ROI/注額</th>' +
+    '<th class="hide-md" style="padding-right:12px">最大回撤</th></tr></thead><tbody>' + rows +
+    "</tbody></table></div>" + detail +
+    '<details style="margin-top:12px"><summary style="font-size:14px">方向別與 16 種個別（連 ' + n +
+    ' 期）</summary><div class="grid24" style="margin-top:8px">' + dirCards + "</div>" +
+    '<ul class="rows">' + perRows + "</ul></details>" +
+    '<p class="small" style="margin-top:12px">假設：和局退款（站內規則未核對，若判輸 EV 再低約 0.44%/注）；合併含同遊戲大小/單雙相關、非獨立樣本，且目前希臘長歷史主導，正損益格子多為樣本波動與多重比較，不可當獲利證據。娛樂最小傷害版：平注單發、只等連 7–9、單位 ≤ 本金 0.5%、停損停利 ±5 單位、不倍投。</p>');
+  return h;
+}
+const EP_ALPHA = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+function decodeEps(text) {
+  return [...(text || "")].map(ch => {
+    const v = EP_ALPHA.indexOf(ch);
+    return { losses: Math.floor(v / 3), end: ["w", "t", "o"][v % 3] };
+  });
+}
+function simBacktest(eps, base, bankroll, payout, cap) {
+  let bal = bankroll, minBal = bankroll, pnl = 0, wagered = 0;
+  let settled = 0, wins = 0, busts = 0, ties = 0, opens = 0, ruinAt = null, worst = 0;
+  const curve = [bal];
+  for (let i = 0; i < eps.length; i++) {
+    const { losses, end } = eps[i];
+    if (end === "o" && losses < cap) { opens++; continue; }
+    let ep = 0, done = false;
+    for (let k = 1; k <= cap; k++) {
+      const bet = base * 2 ** (k - 1);
+      if (k <= losses) {
+        if (bal < bet) { ruinAt = i + 1; break; }
+        bal -= bet; ep -= bet; wagered += bet; minBal = Math.min(minBal, bal);
+        if (k === cap) { busts++; done = true; }
+      } else if (end === "w") {
+        if (bal < bet) { ruinAt = i + 1; break; }
+        bal += bet * (payout - 1); ep += bet * (payout - 1); wagered += bet;
+        wins++; done = true; break;
+      } else if (end === "t") { ties++; done = true; break; }
+      else break;
+    }
+    minBal = Math.min(minBal, bal);
+    if (ruinAt !== null) { pnl += ep; curve.push(bal); break; }
+    if (done) { settled++; pnl += ep; worst = Math.min(worst, ep); curve.push(bal); }
+    else opens++;
+  }
+  let peak = curve[0], dd = 0;
+  for (const c of curve) { peak = Math.max(peak, c); dd = Math.max(dd, peak - c); }
+  const round2 = x => Math.round(x * 100) / 100;
+  return { triggers: eps.length, settled, wins, busts, ties, open: opens,
+    winPct: wins + busts ? round2(wins * 100 / (wins + busts)) : null,
+    wagered: round2(wagered), pnl: round2(pnl),
+    roiPct: wagered ? round2(pnl * 100 / wagered) : null,
+    bankrollStart: bankroll, bankrollEnd: round2(bal), bankrollMin: round2(minBal),
+    maxDrawdown: round2(dd), worstEpisode: round2(worst),
+    ruin: ruinAt !== null, ruinAtTrigger: ruinAt,
+    curve: curve.length > 400
+      ? curve.filter((_, i) => i % Math.ceil(curve.length / 400) === 0 || i === curve.length - 1)
+      : curve };
+}
+function simulatorHtml() {
+  const baseN = Math.max(0, Number(simSel.base) || 0);
+  const bankrollN = Math.max(0, Number(simSel.bankroll) || 0);
+  const payoutN = Number(simSel.payout) || 0;
+  const valid = baseN > 0 && bankrollN > 0 && payoutN >= 1 && payoutN <= 3;
+  const cap = simSel.cap;
+  const rows = Array.from({ length: cap }, (_, i) => {
+    const bet = baseN * 2 ** i, cum = baseN * (2 ** (i + 1) - 1);
+    return { hand: i + 1, bet, cum, winGross: bet * payoutN,
+             winNet: bet * payoutN - cum, afterLoss: bankrollN - cum,
+             affordable: cum <= bankrollN };
+  });
+  const maxHands = rows.filter(x => x.affordable).length;
+  const totalRisk = rows[rows.length - 1]?.cum || 0;
+  const negFrom = rows.find(x => x.winNet < 0)?.hand;
+  const ev = rows.reduce((a, x) => a + 0.5 ** x.hand * x.winNet, 0) + 0.5 ** cap * -totalRisk;
+  const scopeName = simSel.scope === "merged" ? "16 種合併" : streamOf(simSel.scope).name;
+  let result = "";
+  if (valid) {
+    const text = simSel.scope === "merged"
+      ? A.simulator?.episodes_merged?.[simSel.entryN]
+      : A.simulator?.episodes_per_stream?.[simSel.scope]?.[simSel.entryN];
+    const r = simBacktest(decodeEps(text), baseN, bankrollN, payoutN, cap);
+    result = '<div class="kpis" style="margin-top:12px">' +
+      kpi("觸發 / 結算", num(r.triggers) + " / " + num(r.settled),
+          "贏 " + num(r.wins) + " · 追滿爆 " + num(r.busts) + " · 和退款 " + num(r.ties) +
+          " · 未結算 " + num(r.open)) +
+      kpi("episode 勝率", r.winPct !== null ? r.winPct + "%" : "—",
+          "理論 " + ((1 - 0.5 ** cap) * 100).toFixed(2) + "%") +
+      kpi("損益 / ROI", signed(r.pnl),
+          "總注額 " + num(r.wagered) + " · ROI " + (r.roiPct !== null ? signed(r.roiPct) + "%" : "—"),
+          r.pnl >= 0 ? "var(--good)" : "var(--bad)") +
+      kpi("本金起訖", num(r.bankrollStart) + " → " + num(r.bankrollEnd),
+          r.ruin ? "第 " + r.ruinAtTrigger + " 次觸發爆倉停算"
+                 : "最低 " + num(r.bankrollMin) + " · 最大回撤 " + num(r.maxDrawdown) +
+                   " · 最差單次 " + signed(r.worstEpisode),
+          r.ruin ? "var(--bad)" : null) + "</div>" +
+      '<div class="altbox" style="margin-top:12px">' + curveSvg(r.curve) +
+      '<p class="small">本金曲線（episode 串接）· 觸發樣本 ' + num(r.triggers) +
+      " 次、結算 " + num(r.settled) + " 次 · 來源：公開開獎頁彙整 · 計算於 " +
+      fmtTime(A.computed_at) + "（台北）。本金不足下下一手即爆倉停算；和局退款、未結算不進損益。合併含同遊戲相關性且希臘長歷史主導，獲利數字不可當證據。</p></div>";
+  }
+  return card("模擬下單計算", "連期反壓、沒開出雙倍反壓 · 只模擬不下注",
+    '<div class="formgrid">' +
+    '<label class="f">起始注<input aria-label="起始注" inputmode="decimal" type="text" data-sim="base" value="' + esc(simSel.base) + '"></label>' +
+    '<label class="f">本金<input aria-label="本金" inputmode="decimal" type="text" data-sim="bankroll" value="' + esc(simSel.bankroll) + '"></label>' +
+    '<label class="f">總賠率（含本金）<input aria-label="總賠率" inputmode="decimal" type="text" data-sim="payout" value="' + esc(simSel.payout) + '"></label>' +
+    '<label class="f">連幾期進場<select aria-label="連幾期進場" data-sim="entryN">' +
+      LENGTHS.map(x => '<option value="' + x + '"' + (x === simSel.entryN ? " selected" : "") +
+        ">連 " + x + " 期</option>").join("") + "</select></label>" +
+    '<label class="f">倍投上限<select aria-label="倍投上限手數" data-sim="cap">' +
+      [1,2,3,4,5,6,7,8,9,10].map(x => '<option value="' + x + '"' + (x === cap ? " selected" : "") +
+        ">" + x + " 手</option>").join("") + "</select></label>" +
+    '<label class="f">回測範圍<select aria-label="回測範圍" data-sim="scope">' +
+      '<option value="merged"' + (simSel.scope === "merged" ? " selected" : "") + ">16 種合併</option>" +
+      CATALOG.map(([id]) => '<option value="' + id + '"' + (simSel.scope === id ? " selected" : "") +
+        ">" + esc(streamOf(id).name) + "</option>").join("") + "</select></label></div>" +
+    (!valid ? '<p style="margin-top:8px;font-size:14px;color:var(--alert)">起始注與本金要大於 0，賠率介於 1–3。</p>' : "") +
+    '<div class="kpis" style="margin-top:16px">' +
+    kpi("本金最多追幾手", maxHands + " 手",
+        maxHands < cap ? "第 " + (maxHands + 1) + " 手累計超過本金，下不了（爆倉點）" : "上限手數都下得了",
+        maxHands < cap ? "var(--bad)" : null) +
+    kpi("追滿全輸", num(totalRisk), bankrollN ? "佔本金 " + (totalRisk / bankrollN * 100).toFixed(1) + "%" : null) +
+    kpi("理論勝率 / 爆倉率", ((1 - 0.5 ** cap) * 100).toFixed(2) + "%",
+        "爆倉率 " + (0.5 ** cap * 100).toFixed(3) + "% · EV " + signed(Math.round(ev * 100) / 100) + "/次進場") +
+    kpi("贏也虧", negFrom ? "第 " + negFrom + " 手起" : "無",
+        negFrom ? "賠率 < 2 追越深贏回越少" : "賠率 ≥ 2 每手贏都淨賺",
+        negFrom ? "var(--bad)" : null) + "</div>" +
+    '<div class="tblwrap"><table><thead><tr><th style="padding-left:12px">手</th><th>注額</th>' +
+    '<th>累計投入</th><th class="hide-sm">這手贏回</th><th>贏淨損益</th>' +
+    '<th class="hide-md" style="padding-right:12px">輸到這手本金剩</th></tr></thead><tbody>' +
+    rows.map(x => '<tr' + (x.affordable ? "" : ' style="background:var(--alert-bg);color:var(--alert)"') +
+      '><td style="padding-left:12px;font-weight:900">第 ' + x.hand + " 手" +
+      (x.affordable ? "" : "（下不了）") + "</td><td>" + num(x.bet) + "</td><td>" + num(x.cum) +
+      '</td><td class="hide-sm">' + num(Math.round(x.winGross * 100) / 100) +
+      '</td><td style="font-weight:700;color:' + (x.winNet >= 0 ? "var(--good)" : "var(--bad)") + '">' +
+      signed(Math.round(x.winNet * 100) / 100) + '</td><td class="hide-md" style="padding-right:12px">' +
+      num(x.afterLoss) + "</td></tr>").join("") + "</tbody></table></div>" +
+    '<h3 style="margin-top:20px;font-weight:900">回測實際觸發<span class="meta" style="margin-left:8px;font-weight:400">' +
+    esc(scopeName) + " · 連 " + simSel.entryN + " 期進場</span></h3>" + result);
+}
+
+// ---- 通知設定（我的通知：個人碼身分、串自己管道） ----
+const codeKey = "keno-personal-code";
+let code = new URLSearchParams(location.search).get("code") || localStorage.getItem(codeKey) || "";
+if (code) localStorage.setItem(codeKey, code);
+let draft = null;         // 編輯中的個人設定草稿
+let draftChannels = null; // 管道開關草稿
+let creds = {};           // 待送憑證輸入（不回填明文）
+let clears = {};          // 清除已存憑證標記
+let notifyMsg = "", notifyErr = "", confirmDelete = false, startMsg = "";
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "Content-Type": "application/json",
+    "X-Personal-Code": code, ...(opts.headers || {}) } });
+  return { status: r.status, body: await r.json().catch(() => ({})) };
+}
+function resetDraft() {
+  if (!profile) { draft = null; draftChannels = null; return; }
+  draft = JSON.parse(JSON.stringify(profile.settings));
+  draftChannels = {};
+  for (const name of ["inapp", "discord", "line", "telegram", "whatsapp"])
+    draftChannels[name] = !!profile.channels[name]?.enabled;
+  creds = {}; clears = {}; confirmDelete = false;
+}
+async function loadMe() {
+  if (!code) { profile = null; resetDraft(); return; }
+  const { status, body } = await api("/api/me");
+  if (status === 200) { profile = body.profile; startMsg = ""; }
+  else { profile = null; startMsg = "個人碼無效或設定已刪除，請重新建立。"; }
+  resetDraft();
+}
+const CH_LABEL = { inapp: "站內／Muse 聊天", discord: "Discord", line: "LINE",
+                   telegram: "Telegram", whatsapp: "WhatsApp" };
+const CH_HELP = {
+  inapp: "通知記入下方「我的通知紀錄」，開著這個頁面會即時更新；免填任何憑證。",
+  discord: "在你自己的 Discord 伺服器 → 伺服器設定 → 整合 → Webhook → 新增 Webhook → 選要接收的頻道 → 複製 Webhook 網址貼到這裡。已串接時留空不變更。",
+  line: "用你自己的 LINE 官方帳號（OA）：先加 OA 為好友並傳一則訊息，從 OA 的 Messaging API 擷取你的 userId，再把 userId 與 channel access token 貼到這裡。注意：LINE push 會耗免費額度（約 200 則/月），連續通知可能很快用完，門檻請斟酌。已串接時留空不變更。",
+  telegram: "先在 Telegram 用 BotFather 建自己的 bot 取得 bot token，再對你的 bot 傳 /start，取得你的 chat id 後兩個一起貼到這裡。已串接時留空不變更。",
+  whatsapp: "用 CallMeBot 免費個人 API：依 CallMeBot 啟用步驟用你的 WhatsApp 傳啟用訊息、取得本人 apikey，再把含國碼的號碼與 apikey 貼到這裡。CallMeBot 是第三方免費服務，穩定性不保證。已串接時留空不變更。",
 };
-$('btn-restore').onclick=async()=>{
-  code=$('input-code').value.trim(); localStorage.setItem(codeKey,code); await loadMe();
+const CH_FIELDS = {
+  discord: [["webhook", "我的 Discord Webhook 網址", "https://discord.com/api/webhooks/…", true]],
+  line: [["userId", "我的 LINE userId", "U 開頭加 32 位英數", false],
+         ["token", "我的 LINE channel access token", "Messaging API 的 channel access token", true]],
+  telegram: [["botToken", "我的 Telegram bot token", "數字:英數（BotFather 給的 token）", true],
+             ["chatId", "我的 Telegram chat id", "數字 chat id（對 bot 傳 /start 後取得）", false]],
+  whatsapp: [["phone", "我的 WhatsApp 號碼（含國碼）", "例：8869xxxxxxxx", false],
+             ["apikey", "我的 CallMeBot apikey", "CallMeBot 回覆的 apikey", true]],
 };
-$('me-form').onsubmit=async(e)=>{
-  e.preventDefault();
-  const picked=[...document.querySelectorAll('.f-stream:checked')].map(cb=>cb.value);
-  const payload={settings:{enabled:$('f-enabled').checked,threshold:Number($('f-threshold').value),
-    dailyCap:Number($('f-cap').value),modeSame:$('f-same').checked,modeAlt:$('f-alt').checked,
-    continueNotify:$('f-continue').checked,strategyEnabled:$('f-strategy').checked,
-    strategyN:Number($('f-strategyN').value),streams:picked.length?picked:null},
-    channels:{discord:{enabled:$('c-discord-on').checked,webhook:$('c-discord-webhook').value},
-      line:{enabled:$('c-line-on').checked,userId:$('c-line-userId').value,token:$('c-line-token').value},
-      telegram:{enabled:$('c-telegram-on').checked,chatId:$('c-telegram-chatId').value,botToken:$('c-telegram-botToken').value},
-      whatsapp:{enabled:$('c-whatsapp-on').checked,phone:$('c-whatsapp-phone').value,apikey:$('c-whatsapp-apikey').value}}};
-  const {status,body}=await api('/api/me',{method:'PUT',body:JSON.stringify(payload)});
-  if(status===200){ fillForm(body.profile);
-    document.querySelectorAll('input[type=password]').forEach(i=>i.value='');
-    $('me-msg').innerHTML='<span class="ok">已儲存。再按各管道「測試」確認收到。</span>'; }
-  else $('me-msg').innerHTML='<span class="err">儲存失敗：'+esc(body.error||status)+'</span>';
-};
-document.querySelectorAll('[data-test]').forEach(btn=>btn.onclick=async()=>{
-  const name=btn.dataset.test;
-  $('me-msg').textContent='測試 '+name+' 中…';
-  const {status,body}=await api('/api/me/test',{method:'POST',body:JSON.stringify({channel:name})});
-  $('me-msg').innerHTML=body.ok?'<span class="ok">'+name+' 測試已送出，請確認收到。</span>'
-    :'<span class="err">'+name+' 測試失敗：'+esc(body.error||status)+'（先儲存設定；30 秒內只能測一次）</span>';
-  loadMe();
+function channelCard(name) {
+  const c = profile.channels[name] || {};
+  const on = !!draftChannels[name];
+  const configured = !!c.configured;
+  const hint = Object.values(c.masked || {}).filter(Boolean).join(" / ");
+  let h = '<div class="altbox"><div class="flex">' +
+    chip(CH_LABEL[name], on ? "開啟" : "關閉", on, "channel", name) +
+    '<span style="font-size:12px;font-weight:700;color:' +
+    (configured ? "var(--good)" : "var(--dim)") + '">' +
+    (name === "inapp" ? "免串接，通知記入下方紀錄"
+      : configured ? "已串接" + (hint ? "（" + esc(hint) + "）" : "") : "待串接") + "</span>" +
+    '<button type="button" class="btn alt ml-auto" data-test="' + name +
+    '" aria-label="送測試通知到我的 ' + CH_LABEL[name] + '">送測試通知</button></div>';
+  if (on) {
+    h += '<p class="small" style="margin-top:8px">' + esc(CH_HELP[name]) + "</p>";
+    if (name === "telegram" && botUsername)
+      h += '<p class="small">共用 bot：<a href="https://t.me/' + esc(botUsername) + '">@' +
+        esc(botUsername) + "</a>，先對它傳 /start，再填你的 chat_id（bot token 可留空）。</p>";
+    for (const [field, label, placeholder, secret] of CH_FIELDS[name] || []) {
+      h += '<div style="margin-top:8px"><label class="f" for="cred-' + name + "-" + field + '">' +
+        esc(label) + '</label><input id="cred-' + name + "-" + field + '" type="' +
+        (secret ? "password" : "text") + '" autocomplete="off" placeholder="' + esc(placeholder) +
+        '" data-cred="' + name + "." + field + '" value="' + esc(creds[name + "." + field] || "") +
+        '" style="margin-top:4px"></div>';
+    }
+    if (name !== "inapp" && configured && !clears[name])
+      h += '<button type="button" class="btn alt" data-clear="' + name +
+        '" aria-label="清除已存的 ' + CH_LABEL[name] +
+        ' 憑證" style="margin-top:8px;color:var(--alert)">清除已存憑證</button>';
+    if (clears[name])
+      h += '<p style="margin-top:8px;font-size:12px;font-weight:700;color:var(--alert)">儲存後將清除已存的 ' +
+        CH_LABEL[name] + " 憑證。</p>";
+    const st = c.status;
+    if (st) h += '<p class="small" style="margin-top:6px">' +
+      (st.ok ? "上次送出成功" : "上次失敗：" + esc(st.error || "")) +
+      "（" + fmtTime(st.at) + "）</p>";
+  }
+  return h + "</div>";
+}
+function renderNotify() {
+  const el = $("view-notify");
+  if (!profile) {
+    el.innerHTML = card("我的通知", "每個人各自一份，所有管道都能串接",
+      '<p class="small" style="margin-top:4px">不用帳號：建立後會給你一組個人碼，設定存在伺服器，換手機用個人連結就能找回。個人碼等同鑰匙，不要傳給別人。五種管道任選開啟、串接自己的接收端：站內紀錄免串接；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人。</p>' +
+      '<button type="button" class="btn" data-act="create" style="margin-top:12px">建立我的通知</button>' +
+      '<div style="margin-top:16px"><label class="f" for="input-code">已有個人碼？貼上找回</label>' +
+      '<div class="flex" style="margin-top:4px"><input id="input-code" type="text" placeholder="k 開頭的個人碼" autocomplete="off" style="flex:1;min-width:200px">' +
+      '<button type="button" class="btn alt" data-act="restore">找回設定</button></div></div>' +
+      (startMsg ? '<p class="msg err">' + esc(startMsg) + "</p>" : ""));
+    return;
+  }
+  const d = draft;
+  const notifyIds = CATALOG.map(([id]) => id)
+    .filter(id => d.streamModes[id] === "both" || d.streamModes[id] === "notify");
+  const displayCount = CATALOG.filter(([id]) =>
+    d.streamModes[id] === "both" || d.streamModes[id] === "display").length;
+  const grouped = GAMES.map(g => {
+    const chips = CATALOG.filter(([id]) => id.startsWith(g.id + ".")).map(([id, name]) => {
+      const label = name.replace(g.name + " ", "");
+      return chip(label, null, notifyIds.includes(id), "stream", id);
+    }).join("");
+    return '<div class="flex" style="align-items:center"><span style="width:112px;flex:none;font-size:14px;font-weight:700">' +
+      esc(g.name) + "</span>" + chips + "</div>";
+  }).join("");
+  let h = card("我的通知", "每個人各自一份，所有管道都能串接",
+    '<p class="small" style="margin-top:4px">這是你自己的通知訂閱，跟其他人的設定互不影響，也不能改別人的管道。五種管道任選開啟、串接自己的接收端：站內紀錄免串接；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人，不要把憑證貼到聊天或公開處。</p>' +
+    '<div style="margin-top:12px;display:grid;gap:16px">' +
+    '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
+    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知門檻（連續幾期）</p>' +
+    seg("我的通知門檻期數", [3,4,5,6,7,8,9,10,11,12].map(x => [x, "連 " + x + " 期"]), d.threshold, "threshold") + "</div>" +
+    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">接近警示（幾期起標橘色）</p>' +
+    seg("接近警示期數",
+        Array.from({ length: Math.max(1, d.threshold - 2) }, (_, i) => i + 2)
+          .map(x => [x, "≥" + x + " 期"]),
+        Math.min(d.nearThreshold, Math.max(2, d.threshold - 1)), "near") + "</div>" +
+    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知模式</p><div class="flex">' +
+    chip("連續一樣", "連 " + d.threshold + " 期同方向", d.modeSame, "toggle", "modeSame") +
+    chip("連續交替", "連 " + d.threshold + " 期大小/單雙交替", d.modeAlt, "toggle", "modeAlt") +
+    chip("策略訊號", d.strategyEnabled ? "連 " + d.strategyN + " 期進場" : "關閉",
+         d.strategyEnabled, "toggle", "strategyEnabled") + "</div>" +
+    (d.strategyEnabled
+      ? '<div style="margin-top:12px;display:grid;gap:12px">' +
+        '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">策略連幾期進場</p>' +
+        seg("我的策略進場期數", LENGTHS.map(x => [x, "連 " + x + " 期"]), d.strategyN, "strategyn") + "</div>" +
+        '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">策略打法（追打上限）</p>' +
+        seg("我的策略打法", VARIANTS.map(([id, label]) => [id, label]), d.strategyVariant, "strategyvariant") +
+        "</div></div>"
+      : "") +
+    (!d.modeSame && !d.modeAlt && !d.strategyEnabled
+      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">兩種模式都關閉且策略訊號未開：你不會收到任何通知。</p>' : "") +
+    "</div>" +
+    '<div class="flex" style="align-items:center"><label class="f" for="f-cap">每日上限（防洗版）</label>' +
+    '<input id="f-cap" type="number" min="1" max="200" value="' + d.dailyCap + '" style="width:110px">' +
+    chip("達門檻後每期都通知", d.continueNotify ? "延續每期" : "只首次觸發",
+         d.continueNotify, "toggle", "continueNotify") + "</div>" +
+    '<div><div class="flex" style="margin-bottom:6px"><p style="margin:0;font-size:14px;font-weight:700">要通知的彩球（' +
+    notifyIds.length + '/16 種）</p>' +
+    '<button type="button" class="chip" data-act="streams-all" aria-label="我的通知種別全部選取">全部</button>' +
+    '<button type="button" class="chip" data-act="streams-none" aria-label="我的通知種別全部清除">清除</button></div>' +
+    '<div style="display:grid;gap:12px">' + grouped + "</div>" +
+    (notifyIds.length === 0
+      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有選任何種別：你不會收到任何通知。</p>' : "") +
+    "</div>" +
+    '<div style="border-top:1px solid var(--border);padding-top:12px;display:grid;gap:10px">' +
+    '<p style="margin:0;font-size:14px;font-weight:700">接收管道（每種都能串接自己的）</p>' +
+    ["inapp", "discord", "line", "telegram", "whatsapp"].map(channelCard).join("") +
+    (Object.values(draftChannels).every(v => !v)
+      ? '<p style="font-size:14px;color:var(--alert)">沒有開啟任何接收管道：達門檻也不會送到任何地方（紀錄仍會保留供查詢）。</p>' : "") +
+    "</div></div>");
+  // 顯示/通知選擇
+  const modeOptions = [["both", "兩者"], ["display", "只顯示"], ["notify", "只通知"], ["off", "都不"]];
+  h += card("彩球顯示／通知選擇",
+    "顯示 " + displayCount + "/16 種 · 通知 " + notifyIds.length + "/16 種",
+    '<p class="small" style="margin-top:4px">每種分開選：兩者＝顯示也通知、只顯示＝看得到不通知、只通知＝即時監控（含下方監測卡）不顯示但照樣通知進紀錄、都不＝不顯示也不通知。統計／分析（回測·策略·模擬）是分析工具，仍含全部 16 種。</p>' +
+    '<div class="flex" style="margin-top:12px">' +
+    modeOptions.map(([m, label]) =>
+      '<button type="button" class="chip" data-allmode="' + m + '" aria-label="全部種別設為' +
+      label + '">全部' + label + "</button>").join("") + "</div>" +
+    '<div style="margin-top:16px;display:grid;gap:20px">' +
+    GAMES.map(g => '<div><p style="margin:0 0 8px;font-size:14px;font-weight:900">'  + esc(g.name) +
+      '</p><div style="display:grid;gap:12px">' +
+      CATALOG.filter(([id]) => id.startsWith(g.id + ".")).map(([id, name]) =>
+        '<div class="flex" style="align-items:center"><p style="margin:0;width:112px;flex:none;font-size:14px;font-weight:700">' +
+        esc(name.replace(g.name + " ", "")) + "</p>" +
+        '<div class="seg" role="group" aria-label="' + esc(name) + ' 顯示通知模式">' +
+        modeOptions.map(([m, label]) =>
+          '<button type="button" aria-pressed="' + (d.streamModes[id] === m) +
+          '" class="' + (d.streamModes[id] === m ? "on" : "") +
+          '" data-streammode="' + id + ":" + m + '">' + label + "</button>").join("") +
+        "</div></div>").join("") +
+      "</div></div>").join("") + "</div>" +
+    (notifyIds.length === 0
+      ? '<p style="margin-top:12px;font-size:14px;color:var(--alert)">目前沒有任何種別會通知（全部只顯示或都不）。</p>' : "") +
+    (displayCount === 0
+      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有任何種別會顯示在即時監控（含下方監測卡）。</p>' : ""));
+  // 儲存列＋紀錄
+  h += '<div class="stickybar">' +
+    '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知</button>' +
+    '<button type="button" class="btn alt" data-act="link">複製我的個人連結</button>' +
+    (confirmDelete
+      ? '<span style="font-size:14px;font-weight:700;color:var(--alert)">確定取消訂閱？各管道已存憑證與紀錄會一併刪除。</span>' +
+        '<button type="button" class="btn danger" data-act="delete-confirm">確定取消訂閱</button>' +
+        '<button type="button" class="btn alt" data-act="delete-cancel">先不要</button>'
+      : '<button type="button" class="btn alt" data-act="delete">取消訂閱</button>') +
+    (notifyMsg ? '<span class="msg ok" role="status" style="margin:0">' + esc(notifyMsg) + "</span>" : "") +
+    (notifyErr ? '<span class="msg err" role="alert" style="margin:0">' + esc(notifyErr) + "</span>" : "") +
+    "</div>";
+  const deliveries = profile.deliveries || [];
+  const resultText = results => Object.entries(results || {}).map(([c, r]) =>
+    (CH_LABEL[c] || c) + " " + (r === "sent" ? "已送出" : r === "recorded" ? "已記錄" : "送出失敗")
+  ).join(" · ");
+  h += card(null, null,
+    '<p style="margin:0 0 6px;font-size:14px;font-weight:700">我的通知紀錄</p>' +
+    (deliveries.length
+      ? '<ul class="rows">' + deliveries.map(x =>
+          '<li style="font-size:14px"><span style="font-weight:700">' + esc(x.name) + "</span> " +
+          esc(x.mode) + (x.length ? " " + x.length + " 期（最新 " + esc(x.last) + "）" : "") +
+          ' <span class="small">期號 ' + esc(x.period) + '</span><span class="small" style="display:block">' +
+          fmtTime(x.at) + "（台北）· " + esc(resultText(x.results)) + "</span></li>").join("") + "</ul>"
+      : '<p class="meta">尚無紀錄。達你的門檻時會出現在這裡，延續每期各記一筆直到中斷。</p>'));
+  el.innerHTML = h;
+}
+async function saveNotify() {
+  draft.dailyCap = Number($("f-cap")?.value) || draft.dailyCap;
+  const channels = {};
+  for (const name of ["inapp", "discord", "line", "telegram", "whatsapp"]) {
+    channels[name] = { enabled: !!draftChannels[name] };
+    for (const [field] of CH_FIELDS[name] || [])
+      channels[name][field] = clears[name] ? null : (creds[name + "." + field] || "");
+  }
+  const { status, body } = await api("/api/me", { method: "PUT",
+    body: JSON.stringify({ settings: draft, channels }) });
+  if (status === 200) {
+    profile = body.profile; resetDraft();
+    notifyErr = "";
+    notifyMsg = draft.enabled
+      ? "已儲存：達你的門檻時會送到你開啟且已串接的管道，未串接的管道不會假裝已送。再按各管道「送測試通知」確認收到。"
+      : "已儲存：你的個人通知目前關閉。";
+  } else {
+    notifyMsg = ""; notifyErr = "儲存失敗：" + (body.error || status);
+  }
+  renderNotify(); renderLive();
+}
+
+// ---- 健康檢查 ----
+let healthData = null;
+async function renderHealth() {
+  const el = $("view-health");
+  el.innerHTML = '<p class="center">偵測中…</p>';
+  try {
+    const r = await fetch("/api/health-check");
+    healthData = await r.json();
+  } catch (e) {
+    el.innerHTML = card("偵測程式 · 健康檢查", null,
+      '<p style="text-align:center;color:var(--alert)">偵測失敗：' + esc(e.message) + "</p>");
+    return;
+  }
+  const overflow = document.documentElement.scrollWidth - window.innerWidth;
+  const brokenImgs = [...document.images].filter(i => i.complete && i.naturalWidth === 0).length;
+  const unnamed = [...document.querySelectorAll("button")]
+    .filter(b => !(b.getAttribute("aria-label") || b.textContent.trim())).length;
+  const clientChecks = [
+    { label: "版面吃字/橫向溢出", ok: overflow <= 0,
+      detail: overflow <= 0 ? "目前寬度無橫向溢出、文字未被裁切" : "橫向溢出 " + overflow + "px" },
+    { label: "圖片載入（卡圖）", ok: brokenImgs === 0,
+      detail: document.images.length === 0 ? "本頁無圖片（號碼球為 CSS 繪製，不會卡圖）"
+                                           : "破圖 " + brokenImgs + " 張" },
+    { label: "按鍵可辨識名稱", ok: unnamed === 0,
+      detail: unnamed === 0 ? "所有按鍵都有文字或 aria-label" : unnamed + " 個按鍵無名稱" },
+    { label: "分頁與功能入口",
+      ok: Object.keys(S?.streams || {}).length === 16,
+      detail: "即時監控（含監測卡）/統計/分析（回測·策略·模擬）/通知設定 4 分頁＋頁尾健康檢查；5 遊戲 × 16 種" },
+  ];
+  const badge = st => st === "pass"
+    ? '<span class="badge" style="background:var(--good);margin:0">通過</span>'
+    : st === "warn" ? '<span class="badge near" style="margin:0">警告</span>'
+    : '<span class="badge alert" style="margin:0">失敗</span>';
+  const row = (st, label, detail) =>
+    '<li class="flex" style="align-items:flex-start;font-size:14px"><span style="flex:none;margin-top:2px">' +
+    badge(st) + '</span><div style="min-width:0"><p style="margin:0;font-weight:700">' + esc(label) +
+    '</p><p class="meta" style="margin:0">' + esc(detail) + "</p></div></li>";
+  el.innerHTML =
+    '<div class="kpis" style="grid-template-columns:repeat(3,1fr)">' +
+    kpi("通過", healthData.pass + " 項", null, "var(--good)") +
+    kpi("警告", healthData.warn + " 項", null, healthData.warn ? "var(--odd)" : null) +
+    kpi("失敗", healthData.fail + " 項", null, healthData.fail ? "var(--alert)" : null) + "</div>" +
+    card("偵測程式 · 健康檢查",
+      "檢查於 " + fmtTime(healthData.checkedAt) + "（台北）· 只讀不改資料",
+      '<button type="button" class="btn" data-act="health-rerun" style="margin-top:12px;padding:8px 20px">重新執行偵測</button>' +
+      '<ul class="rows">' +
+      healthData.checks.map(c => row(c.status, c.label, c.detail)).join("") +
+      clientChecks.map(c => row(c.ok ? "pass" : "warn", c.label + "（前端）", c.detail)).join("") +
+      "</ul>") +
+    card("操作與排版建議", "對照常見路單/監控腳本，本次已套用與可再加的",
+      '<div style="margin-top:8px;display:grid;gap:12px;font-size:14px;line-height:1.7">' +
+      '<div><p style="margin:0;font-weight:900">本次已套用</p><ul style="margin:4px 0 0;padding-left:20px;color:var(--dim)">' +
+      "<li>分頁合併為 4 個（即時監控含監測卡／統計／分析含回測·策略·模擬／通知設定），健康檢查收頁尾；分頁列吸頂、手機一列等寬。</li>" +
+      "<li>通知設定儲存列改吸底：改完不用滑到底找儲存鍵。</li>" +
+      "<li>警示色統一：紅=通知中、橘=接近、藍=一般（進度條與徽章一致）。</li>" +
+      "<li>時間全站統一台北時間並標明，不再和開獎時間差 8 小時。</li>" +
+      "<li>回測列的「連 L 期」改真按鍵，鍵盤/輔助工具也能操作。</li></ul></div>" +
+      '<div><p style="margin:0;font-weight:900">可再加（等你點頭，不自行加玩法）</p><ul style="margin:4px 0 0;padding-left:20px;color:var(--dim)">' +
+      "<li>百家樂式大路/珠盤路：16 種各一張路單圖，看龍與跳的形狀比數字直覺。</li>" +
+      "<li>即時監控加「只看接近/通知中」一鍵篩選，16 種不用整列掃。</li>" +
+      "<li>開獎倒數到時震動/聲音提醒（手機需授權，預設關閉）。</li>" +
+      "<li>把健康檢查排程每日自動跑，失敗才通知，平常不吵。</li></ul></div>" +
+      '<p class="small">不建議照抄一般投注腳本的「必勝公式/自動下注」呈現：回測已證實押反邊勝率約 50%，本站定位維持監測＋統計＋模擬，結論寫在分析頁策略段。</p></div>');
+}
+
+// ---- 分頁與載入 ----
+const TABS = [["live", "即時監控"], ["stats", "統計"], ["analysis", "分析"], ["notify", "通知設定"]];
+function show(next) {
+  tab = next;
+  for (const [k] of TABS) {
+    $("view-" + k).classList.toggle("hidden", tab !== k);
+    document.querySelector('#tabs button[data-tab="' + k + '"]')
+      ?.classList.toggle("on", tab === k);
+    document.querySelector('#tabs button[data-tab="' + k + '"]')
+      ?.setAttribute("aria-pressed", tab === k);
+  }
+  $("view-health").classList.toggle("hidden", tab !== "health");
+  $("btn-health").textContent = tab === "health" ? "返回即時監控" : "健康檢查";
+  if (tab === "stats" || tab === "analysis") ensureAnalysis();
+  if (tab === "health") renderHealth();
+  window.scrollTo({ top: 0 });
+}
+async function ensureAnalysis() {
+  if (A) { if (tab === "stats") renderStats(); if (tab === "analysis") renderAnalysis(); return; }
+  try {
+    const r = await fetch("/api/analysis");
+    const body = await r.json();
+    A = body.analysis || null;
+  } catch { A = null; }
+  if (tab === "stats") renderStats();
+  if (tab === "analysis") renderAnalysis();
+}
+let refreshing = false;
+async function load(manual) {
+  if (refreshing) return;
+  refreshing = true;
+  const btn = $("btn-refresh");
+  btn.disabled = true; btn.textContent = "刷新中…";
+  if (manual) $("head-status").textContent = "刷新開獎中…";
+  try {
+    const r = await fetch("/api/state");
+    S = await r.json();
+    botUsername = S.bot_username;
+    const stale = S.updated_at && Date.now() - new Date(S.updated_at) > 10 * 60000;
+    $("head-status").textContent = S.updated_at
+      ? "更新於 " + fmtTime(S.updated_at) + "（台北）" + (stale ? " · 資料可能中斷" : "")
+      : "尚無資料（推送未接通）";
+    $("head-sub").textContent = "16 種大小單雙 · 通知門檻每人可在通知設定自訂（目前連 " +
+      mySettings().threshold + " 期）· 後台每 2 分鐘刷新（即時監控頁每 60 秒）· 時間皆台北時間";
+    renderLive();
+    if (tab === "stats") renderStats();
+  } catch (e) {
+    $("head-status").textContent = "這次刷新失敗，顯示上次資料";
+    if (!S) { S = { streams: {}, periods: {} }; renderLive(); }
+  } finally {
+    refreshing = false;
+    btn.disabled = false; btn.textContent = "立即刷新";
+  }
+}
+$("tabs").innerHTML = TABS.map(([k, t]) =>
+  '<button type="button" data-tab="' + k + '" aria-pressed="' + (k === "live") +
+  '" class="' + (k === "live" ? "on" : "") + '">' + t + "</button>").join("");
+$("year").textContent = new Date().getFullYear();
+$("btn-refresh").onclick = () => load(true);
+$("btn-disclaimer").onclick = () =>
+  $("disclaimer").scrollIntoView({ behavior: "smooth" });
+$("btn-health").onclick = () => show(tab === "health" ? "live" : "health");
+document.addEventListener("click", async e => {
+  const t = e.target.closest("button");
+  if (!t) return;
+  const ds = t.dataset;
+  if (ds.tab) return show(ds.tab);
+  if (ds.jump) return $(ds.jump)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (ds.act === "refresh") return load(true);
+  if (ds.act === "health-rerun") return renderHealth();
+  if (ds.mfilter) { monitorFilter = ds.mfilter; renderMonitor();
+    $("monitor-details").open = true; return; }
+  if (ds.statscope) { statsSel.scope = ds.statscope === "today" ? "today" : Number(ds.statscope);
+    return renderStats(); }
+  if (ds.streakmode) { statsSel.streakMode = ds.streakmode; return renderStats(); }
+  if (ds.btscope) { btSel.scopeMode = ds.btscope; btSel.customMsg = ""; return renderAnalysis(); }
+  if (ds.btdays) { btSel.days = Number(ds.btdays); return renderAnalysis(); }
+  if (ds.btperiods) { btSel.periods = Number(ds.btperiods); btSel.customMsg = ""; return renderAnalysis(); }
+  if (ds.btmode) { btSel.mode = ds.btmode; return renderAnalysis(); }
+  if (ds.btlen) { btSel.len = Number(ds.btlen); return renderAnalysis(); }
+  if (ds.stratn) { stratSel.n = Number(ds.stratn); return renderAnalysis(); }
+  if (ds.stratvariant) { stratSel.variant = ds.stratvariant; return renderAnalysis(); }
+  if (ds.stratpayout) { stratSel.payout = ds.stratpayout; return renderAnalysis(); }
+  // 通知設定
+  if (ds.act === "create") {
+    const { status, body } = await api("/api/me/create", { method: "POST", body: "{}" });
+    if (status === 200) {
+      code = body.code; localStorage.setItem(codeKey, code);
+      profile = body.profile; resetDraft();
+      notifyMsg = "建立完成，預設連 7 期。請按「複製我的個人連結」存好，換手機靠它找回。";
+      notifyErr = ""; renderNotify(); renderLive();
+    } else { startMsg = "建立失敗：" + (body.error || status); renderNotify(); }
+    return;
+  }
+  if (ds.act === "restore") {
+    code = $("input-code").value.trim();
+    localStorage.setItem(codeKey, code);
+    await loadMe(); renderNotify(); renderLive(); return;
+  }
+  if (!draft) return;
+  if (ds.toggle) { draft[ds.toggle] = !draft[ds.toggle]; return renderNotify(); }
+  if (ds.threshold) { draft.threshold = Number(ds.threshold);
+    draft.nearThreshold = Math.min(draft.nearThreshold, Math.max(2, draft.threshold - 1));
+    return renderNotify(); }
+  if (ds.near) { draft.nearThreshold = Number(ds.near); return renderNotify(); }
+  if (ds.strategyn) { draft.strategyN = Number(ds.strategyn); return renderNotify(); }
+  if (ds.strategyvariant) { draft.strategyVariant = ds.strategyvariant; return renderNotify(); }
+  if (ds.stream) {
+    const id = ds.stream, m = draft.streamModes[id];
+    draft.streamModes[id] = (m === "both" || m === "notify")
+      ? (m === "both" ? "display" : "off") : (m === "display" ? "both" : "notify");
+    return renderNotify();
+  }
+  if (ds.act === "streams-all") {
+    for (const [id] of CATALOG)
+      if (draft.streamModes[id] === "display") draft.streamModes[id] = "both";
+      else if (draft.streamModes[id] === "off") draft.streamModes[id] = "notify";
+    return renderNotify();
+  }
+  if (ds.act === "streams-none") {
+    for (const [id] of CATALOG)
+      if (draft.streamModes[id] === "both") draft.streamModes[id] = "display";
+      else if (draft.streamModes[id] === "notify") draft.streamModes[id] = "off";
+    return renderNotify();
+  }
+  if (ds.allmode) {
+    for (const [id] of CATALOG) draft.streamModes[id] = ds.allmode;
+    return renderNotify();
+  }
+  if (ds.streammode) {
+    const [id, m] = ds.streammode.split(":");
+    if (draft.streamModes[id] !== undefined) draft.streamModes[id] = m;
+    return renderNotify();
+  }
+  if (ds.channel) { draftChannels[ds.channel] = !draftChannels[ds.channel]; return renderNotify(); }
+  if (ds.clear) { clears[ds.clear] = true; return renderNotify(); }
+  if (ds.test) {
+    const name = ds.test;
+    notifyMsg = "測試 " + name + " 中…"; notifyErr = ""; renderNotify();
+    const { status, body } = await api("/api/me/test",
+      { method: "POST", body: JSON.stringify({ channel: name }) });
+    if (body.ok) { notifyMsg = CH_LABEL[name] + " 測試已送出，請確認收到。"; notifyErr = ""; }
+    else {
+      notifyMsg = "";
+      notifyErr = CH_LABEL[name] + " 測試失敗：" + (body.error || status) +
+        "（先儲存設定；30 秒內只能測一次）";
+    }
+    await loadMe(); renderNotify(); return;
+  }
+  if (ds.act === "save") return saveNotify();
+  if (ds.act === "link") {
+    const link = location.origin + location.pathname + "?code=" + code + "&tab=notify";
+    try { await navigator.clipboard.writeText(link);
+      notifyMsg = "個人連結已複製，存到自己的備忘錄，不要傳給別人。"; notifyErr = ""; }
+    catch { notifyMsg = "你的個人連結：" + link; notifyErr = ""; }
+    return renderNotify();
+  }
+  if (ds.act === "delete") { confirmDelete = true; return renderNotify(); }
+  if (ds.act === "delete-cancel") { confirmDelete = false; return renderNotify(); }
+  if (ds.act === "delete-confirm") {
+    await api("/api/me", { method: "DELETE" });
+    code = ""; localStorage.removeItem(codeKey);
+    profile = null; resetDraft(); notifyMsg = ""; notifyErr = "";
+    renderNotify(); renderLive(); return;
+  }
 });
-$('btn-link').onclick=async()=>{
-  const link=location.origin+location.pathname+'?code='+code;
-  try{ await navigator.clipboard.writeText(link); $('me-msg').innerHTML='<span class="ok">個人連結已複製，存到自己的備忘錄，不要傳給別人。</span>'; }
-  catch(e){ $('me-msg').textContent='你的個人連結：'+link; }
-};
-$('btn-delete').onclick=async()=>{
-  if(!confirm('刪除你的個人設定與所有串接密鑰？')) return;
-  await api('/api/me',{method:'DELETE'}); code=''; localStorage.removeItem(codeKey);
-  $('me-form').classList.add('hidden'); $('me-start').classList.remove('hidden');
-};
-load(); setInterval(load,60000); loadMe();
-const qt=new URLSearchParams(location.search).get('tab'); if(['stats','analysis','me'].includes(qt)) show(qt);
+document.addEventListener("click", e => {
+  const row = e.target.closest("tr[data-btrow]");
+  if (row && !e.target.closest("button")) {
+    btSel.len = Number(row.dataset.btrow); renderAnalysis();
+  }
+});
+document.addEventListener("input", e => {
+  const t = e.target;
+  if (t.dataset.cred) creds[t.dataset.cred] = t.value;
+  if (t.dataset.sim) {
+    simSel[t.dataset.sim] = t.value;
+    clearTimeout(window.__simT);
+    window.__simT = setTimeout(() => { if (tab === "analysis") renderAnalysis(); }, 350);
+  }
+});
+document.addEventListener("change", e => {
+  const t = e.target;
+  if (t.dataset.sim) {
+    simSel[t.dataset.sim] = ["entryN", "cap"].includes(t.dataset.sim)
+      ? Number(t.value) : t.value;
+    if (tab === "analysis") renderAnalysis();
+  }
+});
+document.addEventListener("submit", e => {
+  if (e.target.id !== "bt-custom") return;
+  e.preventDefault();
+  const value = Number($("bt-custom-periods").value.replace(/,/g, "").trim());
+  if (!Number.isInteger(value) || value < 50 || value > 150000) {
+    btSel.customMsg = "請輸入 50–150,000 之間的整數期數";
+  } else if ((A.periodWindows || []).some(w => w.periods === value)) {
+    btSel.periods = value; btSel.customMsg = "";
+  } else {
+    btSel.customMsg = "網頁版回測由 collector 預算快選檔位（100／300／1,000／3,000／10,000／30,000 期），請選最接近的檔位";
+  }
+  renderAnalysis();
+});
+(async () => {
+  await loadMe();
+  renderNotify();
+  await load(false);
+  const qt = new URLSearchParams(location.search).get("tab");
+  if (["stats", "analysis", "notify", "health", "me"].includes(qt)) show(qt === "me" ? "notify" : qt);
+  setInterval(() => { if (tab === "live") load(false); }, 60000);
+})();
 </script></body></html>`;
 
 export default {
@@ -705,6 +2305,13 @@ export default {
       return Response.json({ ...state, bot_username: env.TG_BOT_USERNAME || null },
         { headers: { "Cache-Control": "public, max-age=30" } });
     }
+    if (url.pathname === "/api/analysis" && request.method === "GET") {
+      const analysis = await env.KV.get("analysis", "json");
+      return Response.json({ ok: !!analysis, analysis },
+        { headers: { "Cache-Control": "public, max-age=60" } });
+    }
+    if (url.pathname === "/api/health-check" && request.method === "GET")
+      return handleHealthCheck(env);
     if (url.pathname === "/api/collector/state" && request.method === "POST") return handleCollector(request, env);
     if (url.pathname === "/tg/webhook" && request.method === "POST") return handleTelegram(request, env);
     if (url.pathname.startsWith("/api/me")) return handlePersonal(request, env, url);

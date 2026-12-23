@@ -1,0 +1,323 @@
+// 彩球網頁版全站偵錯掃描（2026-12-23 建立，保留重跑防回歸）
+// node tests/sweep.mjs [--widths=390,1280] [--shots=目錄]
+// 需要 playwright-core：PLAYWRIGHT=/path/to/playwright-core（預設 /tmp/pwtest/...）
+// 合成彙總資料餵假 KV（不需真實 state、不打真實管道：外部 fetch 全 stub）。
+import http from "node:http"; import fs from "node:fs"; import os from "node:os"; import path from "node:path";
+import { createRequire } from "node:module";
+import worker from "../worker.js";
+
+const arg = k => { const a = process.argv.find(x => x === "--" + k || x.startsWith("--" + k + "="));
+  return a ? (a.split("=")[1] ?? true) : null; };
+const WIDTHS = String(arg("widths") || "390,1280").split(",").map(Number);
+const SHOTS = arg("shots");
+function findChrome() { if (process.env.CHROME) return process.env.CHROME;
+  const base = path.join(os.homedir(), ".cache/ms-playwright");
+  try { for (const d of fs.readdirSync(base).sort().reverse())
+    for (const rel of ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/chrome"]) {
+      const p = path.join(base, d, rel); if (fs.existsSync(p)) return p; } } catch {} }
+let chromium; const req = createRequire(import.meta.url);
+try { ({ chromium } = req(process.env.PLAYWRIGHT || "/tmp/pwtest/node_modules/playwright-core")); }
+catch { ({ chromium } = req("playwright")); }
+
+// ---- 合成彙總（形狀同 push_state.slim()）----
+const CATALOG = [["oregon.sum.size","Oregon Keno 總和大小"],["oregon.sum.parity","Oregon Keno 總和單雙"],
+["oregon.super.size","Oregon Keno BullsEye大小"],["oregon.super.parity","Oregon Keno BullsEye單雙"],
+["taiwan.super.size","台灣賓果賓果 超級獎號大小"],["taiwan.super.parity","台灣賓果賓果 超級獎號單雙"],
+["taiwan.sum.size","台灣賓果賓果 總和大小"],["taiwan.sum.parity","台灣賓果賓果 總和單雙"],
+["greece.sum.size","希臘基諾彩 總和大小"],["greece.sum.parity","希臘基諾彩 總和單雙"],
+["greece.super.size","希臘基諾彩 BullsEye大小"],["greece.super.parity","希臘基諾彩 BullsEye單雙"],
+["canada_w.sum.size","加拿大西部基諾彩 總和大小"],["canada_w.sum.parity","加拿大西部基諾彩 總和單雙"],
+["slovakia.sum.size","斯洛伐克基諾彩 總和大小"],["slovakia.sum.parity","斯洛伐克基諾彩 總和單雙"]];
+const cell = n => [n, Math.floor(n / 2), n - Math.floor(n / 2), 1];
+const winStat = (n, a, b) => ({ n, window: n, counts: { [a]: Math.floor(n / 2), [b]: n - Math.floor(n / 2), "和": 1 },
+  longest_same: 7, longest_same_val: a, longest_alt: 8 });
+function makeWindow(label, days, periods) {
+  const per = {}, stats = {};
+  for (const [id, name] of CATALOG) {
+    const kind = id.endsWith("size") ? ["大", "小"] : ["單", "雙"];
+    per[id] = [3,4,5,6,7,8,9].map(n => cell(2000 >> (n - 3)));
+    stats[id] = winStat(1000, kind[0], kind[1]);
+  }
+  return { label, days, ...(periods ? { periods } : {}),
+    combinedSame: [3,4,5,6,7,8,9].map(n => cell(6000 >> (n - 3))),
+    combinedAlt: [3,4,5,6,7,8,9].map(n => cell(5500 >> (n - 3))),
+    byDir: Object.fromEntries(["大","小","單","雙"].map(v =>
+      [v, [3,4,5,6,7,8,9].map(n => cell(3000 >> (n - 3)))])),
+    perStreamSame: per, perStreamAlt: per, streamStats: stats };
+}
+function makeState() {
+  const streams = {};
+  CATALOG.forEach(([id, name], i) => {
+    const kind = id.endsWith("size") ? ["大", "小"] : ["單", "雙"];
+    streams[id] = { name, last: kind[i % 2], same: i === 0 ? 8 : (i % 5) + 1,
+      alt: i === 1 ? 6 : (i % 4) + 1,
+      recent: Array.from({ length: 15 }, (_, j) => kind[(i + j) % 2]),
+      history_n: 5000, stats100: winStat(100, kind[0], kind[1]),
+      stats300: winStat(300, kind[0], kind[1]),
+      stats_week: winStat(500, kind[0], kind[1]),
+      stats_month: winStat(900, kind[0], kind[1]) };
+  });
+  const nums = Array.from({ length: 20 }, (_, i) => i * 4 + 1);
+  const latest = {}; const periods = {}; const coverage = {};
+  for (const g of ["oregon", "taiwan", "greece", "canada_w", "slovakia"]) {
+    latest[g] = { time: "22:56", period: "123456", numbers: nums, super: 41 };
+    periods[g] = "123456";
+    coverage[g] = { history_n: 5000, approx_days: 20.5, week_target: 2000,
+                    month_target: 8000, half_target: 50000 };
+  }
+  const todayStats = {};
+  for (const [id] of CATALOG) {
+    const kind = id.endsWith("size") ? ["大", "小"] : ["單", "雙"];
+    todayStats[id] = winStat(200, kind[0], kind[1]);
+  }
+  return { v: 2, updated_at: new Date().toISOString(), periods, latest,
+    errors: {}, coverage, streams, backtest: {},
+    today: { date: "2026-12-23", computedAt: new Date().toISOString(),
+      games: ["oregon","taiwan","greece","canada_w","slovakia"].map(g =>
+        ({ game: g, name: g, count: 200, firstTime: "00:00", lastTime: "22:56",
+           estimated: g === "canada_w" })),
+      streamStats: todayStats,
+      streakSame: [3,4,5,6,7,8,9].map(n => cell(800 >> (n - 3))),
+      streakAlt: [3,4,5,6,7,8,9].map(n => cell(700 >> (n - 3))) } };
+}
+function makeAnalysis() {
+  const summary = [1000, 990, 10, 49.7, 50, 990, -25, -2.5, 60, 9, -31,
+                   3, 1, 2, Array.from({ length: 60 }, (_, i) => -i / 2)];
+  const merged = {}, direction = {}, perStream = {};
+  for (const n of [3,4,5,6,7,8,9]) {
+    merged[n] = {}; direction["長大押反邊"] ??= {};
+    for (const v of ["flat1","flat_chase5","mart3","mart4","mart5","mart6"]) {
+      merged[n][v] = { "1.95": summary, "2.0": summary };
+    }
+  }
+  for (const label of ["長大押反邊","長小押反邊","長單押反邊","長雙押反邊"]) {
+    direction[label] = {};
+    for (const n of [3,4,5,6,7,8,9]) {
+      direction[label][n] = {};
+      for (const v of ["flat1","flat_chase5","mart3","mart4","mart5","mart6"])
+        direction[label][n][v] = { "1.95": [990, 49.7, -25], "2.0": [990, 49.7, 0] };
+    }
+  }
+  for (const [id, name] of CATALOG) {
+    perStream[id] = { name, history_n: 5000, by_n: {} };
+    for (const n of [3,4,5,6,7,8,9]) {
+      perStream[id].by_n[n] = {};
+      for (const v of ["flat1","flat_chase5","mart3","mart4","mart5","mart6"])
+        perStream[id].by_n[n][v] = { "1.95": [60, 48.3, -2], "2.0": [60, 48.3, 0] };
+    }
+  }
+  const eps = "0123456789aB".repeat(50);
+  const epMerged = {}, epPer = {};
+  for (const n of [3,4,5,6,7,8,9]) epMerged[n] = eps;
+  for (const [id] of CATALOG) { epPer[id] = {}; for (const n of [3,4,5,6,7,8,9]) epPer[id][n] = eps; }
+  return { windows: [makeWindow("一週", 7), makeWindow("一個月", 30),
+                     makeWindow("3 個月", 90), makeWindow("半年", 183)],
+    periodWindows: [100,300,1000,3000,10000,30000].map(p =>
+      makeWindow("近 " + p.toLocaleString() + " 期", 0, p)),
+    strategy: { variants: [], merged, direction, per_stream: perStream, history_n: {} },
+    simulator: { defaults: {}, episodes_merged: epMerged, episodes_per_stream: epPer },
+    computed_at: new Date().toISOString() };
+}
+
+// ---- 假 KV + stub 外部管道 ----
+function makeEnv(withData) {
+  const store = new Map();
+  if (withData) {
+    store.set("state", JSON.stringify(makeState()));
+    store.set("analysis", JSON.stringify(makeAnalysis()));
+  }
+  const KV = {
+    async get(k, type) { const v = store.get(k);
+      return v == null ? null : (type === "json" ? JSON.parse(v) : v); },
+    async put(k, v) { store.set(k, v); },
+    async delete(k) { store.delete(k); },
+    async list({ prefix }) { return { keys: [...store.keys()]
+      .filter(k => k.startsWith(prefix)).map(name => ({ name })) }; },
+  };
+  return { KV, COLLECTOR_TOKEN: "sweep-token" };
+}
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  const u = String(url);
+  if (/discord\.com|api\.line\.me|api\.telegram\.org|callmebot/.test(u))
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  return realFetch(url, opts);
+};
+function serve(env) {
+  return new Promise(resolve => {
+    const server = http.createServer(async (rq, rs) => {
+      const chunks = []; for await (const c of rq) chunks.push(c);
+      const body = Buffer.concat(chunks);
+      const request = new Request("http://127.0.0.1" + rq.url, {
+        method: rq.method, headers: rq.headers,
+        body: ["GET", "HEAD"].includes(rq.method) ? undefined : body });
+      const response = await worker.fetch(request, env);
+      rs.writeHead(response.status, Object.fromEntries(response.headers));
+      rs.end(Buffer.from(await response.arrayBuffer()));
+    }).listen(0, () => resolve({ server, base: "http://127.0.0.1:" + server.address().port }));
+  });
+}
+
+const R = { pass: 0, fail: 0, failures: [], metrics: {} };
+const ok = (c, n, d = "") => { if (c) R.pass++; else { R.fail++; R.failures.push(n + (d ? " — " + d : "")); }
+  console.log((c ? "PASS " : "FAIL ") + n + (d ? " — " + d : "")); };
+
+const { server, base } = await serve(makeEnv(true));
+const empty = await serve(makeEnv(false));
+R.metrics.state_bytes = JSON.stringify(makeState()).length;
+R.metrics.analysis_bytes = JSON.stringify(makeAnalysis()).length;
+const browser = await chromium.launch({ executablePath: findChrome() });
+
+async function checkPage(page, width, label) {
+  const m = await page.evaluate(() => ({
+    scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth,
+    unnamed: [...document.querySelectorAll("button")]
+      .filter(b => b.offsetParent !== null && !(b.getAttribute("aria-label") || b.textContent.trim())).length,
+    smallTargets: [...document.querySelectorAll("button,select,summary,input")]
+      .filter(e => { const r = e.getBoundingClientRect();
+        return r.height > 0 && r.height < 32 && e.type !== "checkbox"; }).length,
+    brokenImgs: [...document.images].filter(i => i.complete && i.naturalWidth === 0).length,
+  }));
+  ok(m.scrollW <= m.innerW + 1, `[${width}] ${label} 無橫向溢出`, `${m.scrollW}/${m.innerW}`);
+  ok(m.unnamed === 0, `[${width}] ${label} 按鍵皆有名稱`, String(m.unnamed));
+  ok(m.brokenImgs === 0, `[${width}] ${label} 無破圖`);
+  return m;
+}
+async function clickText(page, text, nth = 0) {
+  const loc = page.locator("button:visible", { hasText: text }).nth(nth);
+  await loc.scrollIntoViewIfNeeded(); await loc.click(); await page.waitForTimeout(120);
+}
+
+for (const width of WIDTHS) {
+  const ctx = await browser.newContext({ viewport: { width, height: 900 },
+    permissions: ["clipboard-read", "clipboard-write"] });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("console", msg => { if (msg.type() === "error" &&
+    !/status of (429|404)/.test(msg.text())) errors.push(msg.text()); }); // 429限流/404錯誤碼為預期
+  page.on("pageerror", e => errors.push(String(e)));
+  const t0 = Date.now();
+  await page.goto(base + "/", { waitUntil: "networkidle" });
+  R.metrics["load_ms_" + width] = Date.now() - t0;
+  ok(await page.locator("#view-live").innerText().then(t => t.includes("5 遊戲最新期號")),
+     `[${width}] 即時監控渲染`);
+  await checkPage(page, width, "即時監控");
+  await clickText(page, "立即刷新");
+  ok((await page.locator("#head-status").innerText()).includes("更新於"), `[${width}] 立即刷新`);
+  // 監測卡 + 篩選
+  await page.locator("#monitor-details > summary").click(); await page.waitForTimeout(150);
+  ok((await page.locator("#monitor-body").innerText()).includes("判定與來源"),
+     `[${width}] 監測卡展開`);
+  for (const f of ["通知中", "接近", "顯示中"]) await clickText(page, f);
+  await checkPage(page, width, "監測卡");
+  // 統計
+  await page.locator('#tabs button[data-tab="stats"]').click(); await page.waitForTimeout(300);
+  ok((await page.locator("#view-stats").innerText()).includes("當日統計"), `[${width}] 統計當日`);
+  await clickText(page, "一週"); await clickText(page, "一個月"); await clickText(page, "當日");
+  await clickText(page, "連續交替"); await clickText(page, "連續一樣");
+  await checkPage(page, width, "統計");
+  // 分析：回測切換
+  await page.locator('#tabs button[data-tab="analysis"]').click(); await page.waitForTimeout(300);
+  const analysisText = await page.locator("#view-analysis").innerText();
+  ok(analysisText.includes("連幾期，下一期反轉率") && analysisText.includes("策略回測") &&
+     analysisText.includes("模擬下單計算"), `[${width}] 分析三段渲染`);
+  await clickText(page, "依期數"); await clickText(page, "近 300 期");
+  await page.fill("#bt-custom-periods", "10");
+  await page.locator('#bt-custom button[type="submit"]').click(); await page.waitForTimeout(150);
+  ok((await page.locator("#view-analysis").innerText()).includes("50–150,000"),
+     `[${width}] 自訂期數錯誤提示`);
+  await clickText(page, "依期間"); await clickText(page, "一週"); await clickText(page, "半年");
+  await clickText(page, "連續交替"); await clickText(page, "連續一樣");
+  await page.locator('button[data-btlen="7"]').first().click(); await page.waitForTimeout(150);
+  // 策略切換
+  await clickText(page, "賠率 2.00"); await clickText(page, "倍投≤6手"); await clickText(page, "連9");
+  // 模擬輸入
+  await page.fill('input[data-sim="base"]', "50"); await page.waitForTimeout(500);
+  await page.selectOption('select[data-sim="cap"]', "4"); await page.waitForTimeout(200);
+  await page.selectOption('select[data-sim="scope"]', "oregon.sum.size"); await page.waitForTimeout(200);
+  ok((await page.locator("#view-analysis").innerText()).includes("回測實際觸發"),
+     `[${width}] 模擬計算`);
+  await checkPage(page, width, "分析");
+  // 通知設定：建立→設定→儲存→測試→限流→連結→刪除
+  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(200);
+  await clickText(page, "建立我的通知"); await page.waitForTimeout(300);
+  ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
+     `[${width}] 建立個人通知`);
+  await clickText(page, "連 3 期"); await clickText(page, "連 7 期");
+  await clickText(page, "策略訊號"); await clickText(page, "倍投≤3手");
+  await page.locator('button[data-channel="discord"]').click(); await page.waitForTimeout(150);
+  await page.fill("#cred-discord-webhook",
+    "https://discord.com/api/webhooks/123456789/sweep-token_xyz");
+  await clickText(page, "儲存我的通知"); await page.waitForTimeout(400);
+  ok((await page.locator("#view-notify").innerText()).includes("已儲存"), `[${width}] 儲存設定`);
+  await page.locator('button[data-test="discord"]').click(); await page.waitForTimeout(400);
+  ok((await page.locator("#view-notify").innerText()).includes("測試已送出"),
+     `[${width}] Discord 測試通知`);
+  await page.locator('button[data-test="discord"]').click(); await page.waitForTimeout(400);
+  ok((await page.locator("#view-notify").innerText()).includes("30 秒"),
+     `[${width}] 測試限流 30 秒`);
+  await page.locator('button[data-test="inapp"]').click(); await page.waitForTimeout(400);
+  ok((await page.locator("#view-notify").innerText()).includes("我的通知紀錄"),
+     `[${width}] 站內紀錄`);
+  await clickText(page, "複製我的個人連結"); await page.waitForTimeout(200);
+  const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "");
+  ok(clip.includes("code=k"), `[${width}] 個人連結複製`);
+  // 顯示/通知模式切換
+  await page.locator('button[data-allmode="display"]').click(); await page.waitForTimeout(150);
+  await page.locator('button[data-allmode="both"]').click(); await page.waitForTimeout(150);
+  await checkPage(page, width, "通知設定");
+  if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true });
+    await page.screenshot({ path: path.join(SHOTS, `notify-${width}.png`), fullPage: false }); }
+  await clickText(page, "取消訂閱"); await clickText(page, "確定取消訂閱");
+  await page.waitForTimeout(300);
+  ok((await page.locator("#view-notify").innerText()).includes("建立我的通知"),
+     `[${width}] 刪除個人設定`);
+  // 錯誤個人碼
+  await page.fill("#input-code", "k" + "0".repeat(32));
+  await clickText(page, "找回設定"); await page.waitForTimeout(300);
+  ok((await page.locator("#view-notify").innerText()).includes("個人碼無效"),
+     `[${width}] 錯誤個人碼提示`);
+  // 健康檢查
+  await page.locator("#btn-health").click(); await page.waitForTimeout(500);
+  const healthText = await page.locator("#view-health").innerText();
+  ok(healthText.includes("偵測程式 · 健康檢查") && healthText.includes("判定邊界"),
+     `[${width}] 健康檢查頁`);
+  await clickText(page, "重新執行偵測"); await page.waitForTimeout(500);
+  await checkPage(page, width, "健康檢查");
+  await page.locator("#btn-health").click(); await page.waitForTimeout(200);
+  ok(errors.length === 0, `[${width}] 無 console/page 錯誤`, errors.join("; ").slice(0, 300));
+  await ctx.close();
+}
+
+// 空資料狀態（推送中斷）
+{
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 900 } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+  await page.goto(empty.base + "/", { waitUntil: "networkidle" });
+  ok((await page.locator("#view-live").innerText()).includes("尚無監測資料"),
+     "[empty] 無資料提示");
+  await page.locator('#tabs button[data-tab="stats"]').click(); await page.waitForTimeout(300);
+  ok((await page.locator("#view-stats").innerText()).includes("尚無統計資料"),
+     "[empty] 統計無資料提示");
+  await page.locator('#tabs button[data-tab="analysis"]').click(); await page.waitForTimeout(300);
+  ok((await page.locator("#view-analysis").innerText()).includes("尚無分析資料"),
+     "[empty] 分析無資料提示");
+  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(200);
+  await clickText(page, "建立我的通知"); await page.waitForTimeout(300);
+  ok((await page.locator("#view-notify").innerText()).includes("通知門檻"),
+     "[empty] 無資料仍可建立通知");
+  await page.locator("#btn-health").click(); await page.waitForTimeout(500);
+  ok((await page.locator("#view-health").innerText()).includes("警告"),
+     "[empty] 健康檢查警告推送未接通");
+  ok(errors.length === 0, "[empty] 無 page 錯誤", errors.join("; ").slice(0, 200));
+  await ctx.close();
+}
+
+await browser.close();
+server.close(); empty.server.close();
+console.log("METRICS " + JSON.stringify(R.metrics));
+console.log(`SWEEP ${R.pass} PASS / ${R.fail} FAIL`);
+if (R.failures.length) console.log("FAILURES:\n" + R.failures.join("\n"));
+process.exit(R.fail ? 1 : 0);
