@@ -256,13 +256,35 @@ for (const width of WIDTHS) {
   const notifyInit = await page.locator("#view-notify").innerText();
   ok(notifyInit.includes("加入主畫面") && notifyInit.includes("手機跳通知"),
      `[${width}] 加入主畫面引導＋手機跳通知開關`);
-  await clickText(page, "連 3 期"); await clickText(page, "連 7 期");
+  const barState = () => page.evaluate(() => {
+    const bar = document.getElementById("save-bar");
+    const link = document.querySelector('button[data-act="link"]');
+    const del = document.querySelector('button[data-act="delete"]');
+    return { barHidden: !bar || bar.hidden || bar.offsetParent === null,
+      linkInBar: !!link?.closest(".stickybar"), delInBar: !!del?.closest(".stickybar"),
+      toast: document.querySelector(".toast")?.textContent || "" };
+  });
+  let bs = await barState();
+  ok(bs.barHidden && !bs.linkInBar && !bs.delInBar,
+     `[${width}] 無變更時儲存列收起、連結/取消不在固定列`, JSON.stringify(bs));
+  await clickText(page, "連 8 期");
+  bs = await barState();
+  ok(!bs.barHidden, `[${width}] 改設定後儲存列出現`);
+  await clickText(page, "連 7 期");
+  bs = await barState();
+  ok(bs.barHidden, `[${width}] 改回原設定儲存列自動收起`);
   await clickText(page, "策略訊號"); await clickText(page, "倍投≤3手");
   await page.locator('button[data-channel="discord"]').click(); await page.waitForTimeout(150);
   await page.fill("#cred-discord-webhook",
     "https://discord.com/api/webhooks/123456789/sweep-token_xyz");
   await clickText(page, "儲存我的通知"); await page.waitForTimeout(400);
   ok((await page.locator("#view-notify").innerText()).includes("已儲存"), `[${width}] 儲存設定`);
+  bs = await barState();
+  ok(bs.barHidden && bs.toast.includes("已儲存"),
+     `[${width}] 儲存完操作列關閉、訊息短暫顯示`, JSON.stringify(bs));
+  await page.waitForTimeout(3800);
+  bs = await barState();
+  ok(!bs.toast && bs.barHidden, `[${width}] 儲存訊息自動消失不擋畫面`);
   await page.locator('button[data-test="discord"]').click(); await page.waitForTimeout(400);
   ok((await page.locator("#view-notify").innerText()).includes("測試已送出"),
      `[${width}] Discord 測試通知`);
@@ -280,6 +302,12 @@ for (const width of WIDTHS) {
      (await page.locator("#notify-records").innerText()).includes("測試通知") &&
      (await page.locator("#notify-records").innerText()).includes("剛收到"),
      `[${width}] 站內測試紀錄捲入視野可見`, JSON.stringify(recBox));
+  bs = await barState();
+  ok(bs.toast.includes("測試") && bs.barHidden,
+     `[${width}] 測試成功訊息短暫顯示、操作列不擋`, JSON.stringify(bs));
+  await page.waitForTimeout(3800);
+  bs = await barState();
+  ok(!bs.toast, `[${width}] 測試訊息自動消失`);
   await clickText(page, "複製我的個人連結"); await page.waitForTimeout(200);
   const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "");
   ok(clip.includes("code=k"), `[${width}] 個人連結複製`);

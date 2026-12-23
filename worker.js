@@ -1010,7 +1010,10 @@ footer li{margin-top:6px}footer strong{color:var(--text)}
 @media(min-width:640px){.streamgrid{grid-template-columns:1fr 1fr}}
 .streamcard{border-radius:var(--radius);background:var(--surface);padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
 .streamcard.alerting{border:2px solid var(--alert)}
-.stickybar{position:sticky;bottom:8px;z-index:20;margin-top:16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-radius:var(--radius);background:var(--surface);padding:12px;box-shadow:0 8px 24px rgba(0,0,0,.16)}
+.stickybar{position:sticky;bottom:8px;z-index:20;margin-top:16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-radius:var(--radius);background:var(--surface);padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.16)}
+.stickybar[hidden]{display:none}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:60;width:max-content;max-width:min(92vw,560px);box-sizing:border-box;border-radius:14px;background:var(--text);color:var(--bg);padding:10px 16px;font-size:14px;font-weight:700;line-height:1.5;box-shadow:0 10px 28px rgba(0,0,0,.28);text-align:center}
+.toast.err{background:var(--alert);color:#fff}
 .msg{font-size:14px;font-weight:700;margin-top:10px;line-height:1.6}
 .ok{color:var(--good)}.err{color:var(--alert)}
 svg.chart{display:block;margin:0 auto;width:100%;max-width:672px}
@@ -2021,18 +2024,43 @@ let draftChannels = null; // 管道開關草稿
 let creds = {};           // 待送憑證輸入（不回填明文）
 let clears = {};          // 清除已存憑證標記
 let notifyMsg = "", notifyErr = "", confirmDelete = false, startMsg = "", flashRecord = false;
+let savedSnapshot = "", msgTimer = null, errTimer = null;
+// 儲存/測試訊息短暫顯示後自動消失（只移除 toast，不重繪打斷輸入）
+function setNotifyMsg(msg, ms = 3500) {
+  notifyMsg = msg; clearTimeout(msgTimer);
+  if (msg) msgTimer = setTimeout(() => { notifyMsg = "";
+    document.querySelector(".toast.ok")?.remove(); }, ms);
+}
+function setNotifyErr(msg, ms = 8000) {
+  notifyErr = msg; clearTimeout(errTimer);
+  if (msg) errTimer = setTimeout(() => { notifyErr = "";
+    document.querySelector(".toast.err")?.remove(); }, ms);
+}
+function isDirty() {
+  if (!draft || !draftChannels) return false;
+  const cap = Number(document.getElementById("f-cap")?.value);
+  const d = cap ? { ...draft, dailyCap: cap } : draft;
+  return JSON.stringify({ d, c: draftChannels }) !== savedSnapshot ||
+    Object.values(creds).some(v => String(v || "").trim()) ||
+    Object.values(clears).some(Boolean);
+}
+function syncSaveBar() {
+  const bar = document.getElementById("save-bar");
+  if (bar) bar.hidden = !isDirty();
+}
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { "Content-Type": "application/json",
     "X-Personal-Code": code, ...(opts.headers || {}) } });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 }
 function resetDraft() {
-  if (!profile) { draft = null; draftChannels = null; return; }
+  if (!profile) { draft = null; draftChannels = null; savedSnapshot = ""; return; }
   draft = JSON.parse(JSON.stringify(profile.settings));
   draftChannels = {};
   for (const name of ["inapp", "discord", "line", "telegram", "whatsapp"])
     draftChannels[name] = !!profile.channels[name]?.enabled;
   creds = {}; clears = {}; confirmDelete = false;
+  savedSnapshot = JSON.stringify({ d: draft, c: draftChannels });
 }
 async function loadMe() {
   if (!code) { profile = null; resetDraft(); return false; }
@@ -2120,11 +2148,11 @@ async function enablePush() {
   try {
     const perm = await Notification.requestPermission();
     pushState.permission = perm;
-    if (perm !== "granted") { notifyErr = "通知權限未允許，手機不會跳通知。請允許後再按一次。"; return; }
+    if (perm !== "granted") { setNotifyErr("通知權限未允許，手機不會跳通知。請允許後再按一次。"); return; }
     const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
     await navigator.serviceWorker.ready;
     const { body } = await api("/api/push/vapid-public");
-    if (!body.publicKey) { notifyErr = "伺服器推播金鑰尚未設定，請稍後再試。"; return; }
+    if (!body.publicKey) { setNotifyErr("伺服器推播金鑰尚未設定，請稍後再試。"); return; }
     const key = Uint8Array.from(atob(body.publicKey.replace(/-/g, "+").replace(/_/g, "/") +
       "=".repeat((4 - body.publicKey.length % 4) % 4)), c => c.charCodeAt(0));
     let sub = await reg.pushManager.getSubscription();
@@ -2132,10 +2160,10 @@ async function enablePush() {
       { userVisibleOnly: true, applicationServerKey: key });
     const { status, body: res } = await api("/api/me/push",
       { method: "POST", body: JSON.stringify({ subscription: sub.toJSON() }) });
-    if (status !== 200) { notifyErr = "訂閱存入失敗：" + (res.error || status); return; }
-    pushState.subscribed = true; notifyErr = "";
-    notifyMsg = "手機跳通知已開啟。按「送一則測試」確認手機有跳出來。";
-  } catch (e) { notifyErr = "開啟手機跳通知失敗：" + e.message; }
+    if (status !== 200) { setNotifyErr("訂閱存入失敗：" + (res.error || status)); return; }
+    pushState.subscribed = true; setNotifyErr("");
+    setNotifyMsg("手機跳通知已開啟。按「送一則測試」確認手機有跳出來。");
+  } catch (e) { setNotifyErr("開啟手機跳通知失敗：" + e.message); }
   finally { pushState.busy = false; renderNotify(); }
 }
 async function disablePush() {
@@ -2146,8 +2174,8 @@ async function disablePush() {
     if (sub) { await api("/api/me/push", { method: "DELETE",
       body: JSON.stringify({ endpoint: sub.endpoint }) }); await sub.unsubscribe(); }
     pushState.subscribed = false;
-    notifyMsg = "這台裝置的手機跳通知已關閉，站內紀錄仍會保留。";
-  } catch (e) { notifyErr = "關閉失敗：" + e.message; }
+    setNotifyMsg("這台裝置的手機跳通知已關閉，站內紀錄仍會保留。");
+  } catch (e) { setNotifyErr("關閉失敗：" + e.message); }
   finally { pushState.busy = false; renderNotify(); }
 }
 function channelCard(name) {
@@ -2257,7 +2285,7 @@ function renderNotify() {
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有選任何種別：你不會收到任何通知。</p>' : "") +
     "</div>" +
     '<div style="border-top:1px solid var(--border);padding-top:12px;display:grid;gap:10px">' +
-    '<p style="margin:0;font-size:14px;font-weight:700">接收管道（選在哪收到，改完按下方儲存）</p>' +
+    '<p style="margin:0;font-size:14px;font-weight:700">接收管道（選在哪收到；改了設定下方會出現儲存列）</p>' +
     ["inapp", "discord", "line", "telegram", "whatsapp"].map(channelCard).join("") +
     (Object.values(draftChannels).every(v => !v)
       ? '<p style="font-size:14px;color:var(--alert)">沒有開啟任何接收管道：達門檻也不會送到任何地方（紀錄仍會保留供查詢）。</p>' : "") +
@@ -2288,18 +2316,24 @@ function renderNotify() {
       ? '<p style="margin-top:12px;font-size:14px;color:var(--alert)">目前沒有任何種別會通知（全部只顯示或都不）。</p>' : "") +
     (displayCount === 0
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有任何種別會顯示在即時監控（含下方監測卡）。</p>' : ""));
-  // 儲存列＋紀錄
-  h += '<div class="stickybar">' +
-    '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知（改完要按）</button>' +
+  // 個人連結/取消訂閱：一般卡片，不吸底擋畫面
+  h += card("個人連結與訂閱", null,
+    '<div class="flex" style="margin-top:4px">' +
     '<button type="button" class="btn alt" data-act="link">複製我的個人連結（備份）</button>' +
     (confirmDelete
       ? '<span style="font-size:14px;font-weight:700;color:var(--alert)">確定取消訂閱？各管道已存憑證與紀錄會一併刪除。</span>' +
         '<button type="button" class="btn danger" data-act="delete-confirm">確定取消訂閱</button>' +
         '<button type="button" class="btn alt" data-act="delete-cancel">先不要</button>'
       : '<button type="button" class="btn alt" data-act="delete">取消訂閱（刪除我的設定）</button>') +
-    (notifyMsg ? '<span class="msg ok" role="status" style="margin:0">' + esc(notifyMsg) + "</span>" : "") +
-    (notifyErr ? '<span class="msg err" role="alert" style="margin:0">' + esc(notifyErr) + "</span>" : "") +
-    "</div>";
+    "</div>");
+  // 儲存列：只有未儲存變更時才出現，儲存成功自動收起
+  h += '<div class="stickybar" id="save-bar"' + (isDirty() ? "" : " hidden") + '>' +
+    '<span style="font-size:14px;font-weight:700">有未儲存的變更</span>' +
+    '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知</button>' +
+    '<button type="button" class="btn alt" data-act="discard">還原</button>' +
+    "</div>" +
+    (notifyMsg ? '<div class="toast ok" role="status">' + esc(notifyMsg) + "</div>" : "") +
+    (notifyErr ? '<div class="toast err" role="alert">' + esc(notifyErr) + "</div>" : "");
   const deliveries = profile.deliveries || [];
   const resultText = results => Object.entries(results || {}).map(([c, r]) =>
     (CH_LABEL[c] || c) + " " + (r === "sent" ? "已送出" : r === "recorded" ? "已記錄" : "送出失敗")
@@ -2331,12 +2365,12 @@ async function saveNotify() {
     body: JSON.stringify({ settings: draft, channels }) });
   if (status === 200) {
     profile = body.profile; resetDraft();
-    notifyErr = "";
-    notifyMsg = draft.enabled
-      ? "已儲存：達你的門檻時會送到你開啟且已串接的管道，未串接的管道不會假裝已送。再按各管道「送測試通知」確認收到。"
-      : "已儲存：你的個人通知目前關閉。";
+    setNotifyErr("");
+    setNotifyMsg(draft.enabled
+      ? "已儲存 ✓ 達門檻會送到已串接的管道"
+      : "已儲存 ✓ 個人通知目前關閉");
   } else {
-    notifyMsg = ""; notifyErr = "儲存失敗：" + (body.error || status);
+    setNotifyMsg(""); setNotifyErr("儲存失敗：" + (body.error || status));
   }
   renderNotify(); renderLive();
 }
@@ -2394,7 +2428,7 @@ async function renderHealth() {
       '<div style="margin-top:8px;display:grid;gap:12px;font-size:14px;line-height:1.7">' +
       '<div><p style="margin:0;font-weight:900">本次已套用</p><ul style="margin:4px 0 0;padding-left:20px;color:var(--dim)">' +
       "<li>分頁合併為 4 個（即時監控含監測卡／統計／分析含回測·策略·模擬／通知設定），健康檢查收頁尾；分頁列吸頂、手機一列等寬。</li>" +
-      "<li>通知設定儲存列改吸底：改完不用滑到底找儲存鍵。</li>" +
+      "<li>通知設定儲存列只在有未儲存變更時出現，儲存後自動收起不擋畫面。</li>" +
       "<li>警示色統一：紅=通知中、橘=接近、藍=一般（進度條與徽章一致）。</li>" +
       "<li>時間全站統一台北時間並標明，不再和開獎時間差 8 小時。</li>" +
       "<li>回測列的「連 L 期」改真按鍵，鍵盤/輔助工具也能操作。</li></ul></div>" +
@@ -2502,8 +2536,8 @@ document.addEventListener("click", async e => {
       code = body.code; storeCode(code);
       localStorage.removeItem("keno-link-copied");
       profile = body.profile; resetDraft();
-      notifyMsg = "建立完成，預設連 7 期。現在就按「複製我的個人連結」存到備忘錄，換手機或清除瀏覽資料靠它找回，遺失無法復原。";
-      notifyErr = ""; renderNotify(); renderLive();
+      setNotifyMsg("建立完成，預設連 7 期。現在就按「複製我的個人連結」存到備忘錄，換手機或清除瀏覽資料靠它找回，遺失無法復原。", 9000);
+      setNotifyErr(""); renderNotify(); renderLive();
     } else { startMsg = "建立失敗：" + (body.error === "too_many_profiles_today"
         ? "今天建立次數已達上限（同網路每天 5 次），明天再試，或貼上原個人碼找回。"
         : (body.error || status)); renderNotify(); }
@@ -2517,7 +2551,7 @@ document.addEventListener("click", async e => {
     code = cand;
     if (await loadMe()) { storeCode(code); }
     else if (prevProfile) { code = prevCode; profile = prevProfile; resetDraft();
-      notifyErr = "貼上的個人碼無效，已保留你原本的設定。"; }
+      setNotifyErr("貼上的個人碼無效，已保留你原本的設定。"); }
     else storeCode(code); // 可能是 KV 延遲，保留碼讓重整再試
     renderNotify(); renderLive(); return;
   }
@@ -2560,33 +2594,40 @@ document.addEventListener("click", async e => {
   if (ds.clear) { clears[ds.clear] = true; return renderNotify(); }
   if (ds.test) {
     const name = ds.test;
-    notifyMsg = "測試 " + name + " 中…"; notifyErr = ""; renderNotify();
+    setNotifyMsg("測試 " + name + " 中…"); setNotifyErr(""); renderNotify();
     const { status, body } = await api("/api/me/test",
       { method: "POST", body: JSON.stringify({ channel: name }) });
     if (body.ok) {
-      notifyMsg = name === "inapp"
+      setNotifyMsg(name === "inapp"
         ? (body.push?.sent > 0
           ? "測試已送到手機通知（請看手機有沒有跳出來），紀錄也已寫入下方並捲到紀錄給你確認。"
           : "站內紀錄測試已寫入下方「我的通知紀錄」，已捲到紀錄給你確認。手機沒跳是因為還沒開啟「手機跳通知」（加入主畫面後開啟）。")
-        : CH_LABEL[name] + " 測試已送出，請確認收到。";
-      notifyErr = ""; flashRecord = name === "inapp";
+        : CH_LABEL[name] + " 測試已送出，請確認收到。");
+      setNotifyErr(""); flashRecord = name === "inapp";
     }
     else {
-      notifyMsg = "";
-      notifyErr = CH_LABEL[name] + " 測試失敗：" + (body.error || status) +
-        "（先儲存設定；30 秒內只能測一次）";
+      setNotifyMsg("");
+      setNotifyErr(CH_LABEL[name] + " 測試失敗：" + (body.error || status) +
+        "（先儲存設定；30 秒內只能測一次）");
     }
-    await loadMe(); renderNotify();
+    // 重新載入紀錄/狀態，但保留未儲存的草稿變更不被洗掉
+    const keep = { draft, draftChannels, creds, clears };
+    await loadMe();
+    if (profile) { const snap = savedSnapshot;
+      draft = keep.draft; draftChannels = keep.draftChannels;
+      creds = keep.creds; clears = keep.clears; savedSnapshot = snap; }
+    renderNotify();
     if (flashRecord) $("notify-records")?.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
   if (ds.act === "save") return saveNotify();
+  if (ds.act === "discard") { resetDraft(); setNotifyMsg("已還原為上次儲存的設定"); return renderNotify(); }
   if (ds.act === "link") {
     const link = location.origin + location.pathname + "?code=" + code + "&tab=notify";
     try { await navigator.clipboard.writeText(link);
       localStorage.setItem("keno-link-copied", "1");
-      notifyMsg = "個人連結已複製，存到自己的備忘錄，不要傳給別人。"; notifyErr = ""; }
-    catch { notifyMsg = "你的個人連結：" + link; notifyErr = ""; }
+      setNotifyMsg("個人連結已複製，存到自己的備忘錄，不要傳給別人。"); setNotifyErr(""); }
+    catch { setNotifyMsg("你的個人連結：" + link, 20000); setNotifyErr(""); }
     return renderNotify();
   }
   if (ds.act === "delete") { confirmDelete = true; return renderNotify(); }
@@ -2594,7 +2635,7 @@ document.addEventListener("click", async e => {
   if (ds.act === "delete-confirm") {
     await api("/api/me", { method: "DELETE" });
     code = ""; clearCode();
-    profile = null; resetDraft(); notifyMsg = ""; notifyErr = "";
+    profile = null; resetDraft(); setNotifyMsg(""); setNotifyErr("");
     renderNotify(); renderLive(); return;
   }
 });
@@ -2606,7 +2647,8 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("input", e => {
   const t = e.target;
-  if (t.dataset.cred) creds[t.dataset.cred] = t.value;
+  if (t.dataset.cred) { creds[t.dataset.cred] = t.value; syncSaveBar(); }
+  if (t.id === "f-cap" && draft) { draft.dailyCap = Number(t.value) || draft.dailyCap; syncSaveBar(); }
   if (t.dataset.sim) {
     simSel[t.dataset.sim] = t.value;
     clearTimeout(window.__simT);
