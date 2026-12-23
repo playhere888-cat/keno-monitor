@@ -819,6 +819,8 @@ tr.sel{background:var(--surface-alt)}tr.clickable{cursor:pointer}
 ul.rows{list-style:none;margin:8px 0 0;padding:0}
 ul.rows>li{padding:10px 0;border-top:1px solid var(--border)}
 ul.rows>li:first-child{border-top:0}
+#notify-records{scroll-margin-top:76px}
+ul.rows>li.flash{background:var(--surface-alt);border-radius:12px;padding-left:10px;padding-right:10px;box-shadow:inset 0 0 0 2px var(--good)}
 .flex{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
 .ml-auto{margin-left:auto}
 .grid2{display:grid;gap:24px}@media(min-width:1024px){.grid2{grid-template-columns:1fr 1fr}}
@@ -1846,7 +1848,7 @@ let draft = null;         // 編輯中的個人設定草稿
 let draftChannels = null; // 管道開關草稿
 let creds = {};           // 待送憑證輸入（不回填明文）
 let clears = {};          // 清除已存憑證標記
-let notifyMsg = "", notifyErr = "", confirmDelete = false, startMsg = "";
+let notifyMsg = "", notifyErr = "", confirmDelete = false, startMsg = "", flashRecord = false;
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { "Content-Type": "application/json",
     "X-Personal-Code": code, ...(opts.headers || {}) } });
@@ -1868,10 +1870,10 @@ async function loadMe() {
     startMsg = "個人碼無效或設定已刪除，請重新建立，或貼上正確的個人碼找回。"; }
   resetDraft();
 }
-const CH_LABEL = { inapp: "站內／Muse 聊天", discord: "Discord", line: "LINE",
+const CH_LABEL = { inapp: "站內紀錄", discord: "Discord", line: "LINE",
                    telegram: "Telegram", whatsapp: "WhatsApp" };
 const CH_HELP = {
-  inapp: "通知記入下方「我的通知紀錄」，開著這個頁面會即時更新；免填任何憑證。",
+  inapp: "只記在這個頁面下方「我的通知紀錄」，不會推到 Muse 聊天、也不會推手機；開著這個頁面才即時更新，關掉頁面回來再看紀錄。免填任何憑證。想即時收到請串 Discord／LINE／Telegram／WhatsApp。",
   discord: "在你自己的 Discord 伺服器 → 伺服器設定 → 整合 → Webhook → 新增 Webhook → 選要接收的頻道 → 複製 Webhook 網址貼到這裡。已串接時留空不變更。",
   line: "用你自己的 LINE 官方帳號（OA）：先加 OA 為好友並傳一則訊息，從 OA 的 Messaging API 擷取你的 userId，再把 userId 與 channel access token 貼到這裡。注意：LINE push 會耗免費額度（約 200 則/月），連續通知可能很快用完，門檻請斟酌。已串接時留空不變更。",
   telegram: "先在 Telegram 用 BotFather 建自己的 bot 取得 bot token，再對你的 bot 傳 /start，取得你的 chat id 後兩個一起貼到這裡。已串接時留空不變更。",
@@ -1895,7 +1897,7 @@ function channelCard(name) {
     chip(CH_LABEL[name], on ? "開啟" : "關閉", on, "channel", name) +
     '<span style="font-size:12px;font-weight:700;color:' +
     (configured ? "var(--good)" : "var(--dim)") + '">' +
-    (name === "inapp" ? "免串接，通知記入下方紀錄"
+    (name === "inapp" ? "免串接，只記在本頁紀錄（不推手機）"
       : configured ? "已串接" + (hint ? "（" + esc(hint) + "）" : "") : "待串接") + "</span>" +
     '<button type="button" class="btn alt ml-auto" data-test="' + name +
     '" aria-label="送測試通知到我的 ' + CH_LABEL[name] + '">送測試通知</button></div>';
@@ -1920,7 +1922,7 @@ function channelCard(name) {
         CH_LABEL[name] + " 憑證。</p>";
     const st = c.status;
     if (st) h += '<p class="small" style="margin-top:6px">' +
-      (st.ok ? "上次送出成功" : "上次失敗：" + esc(st.error || "")) +
+      (st.ok ? (name === "inapp" ? "上次寫入紀錄成功" : "上次送出成功") : "上次失敗：" + esc(st.error || "")) +
       "（" + fmtTime(st.at) + "）</p>";
   }
   return h + "</div>";
@@ -1929,7 +1931,7 @@ function renderNotify() {
   const el = $("view-notify");
   if (!profile) {
     el.innerHTML = card("我的通知", "每個人各自一份，所有管道都能串接",
-      '<p class="small" style="margin-top:4px">不用帳號：建立後會給你一組個人碼，設定存在伺服器，換手機用個人連結就能找回。個人碼等同鑰匙，不要傳給別人。五種管道任選開啟、串接自己的接收端：站內紀錄免串接；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人。</p>' +
+      '<p class="small" style="margin-top:4px">不用帳號：建立後會給你一組個人碼，設定存在伺服器，換手機用個人連結就能找回。個人碼等同鑰匙，不要傳給別人。五種管道任選開啟、串接自己的接收端：站內紀錄免串接（只記本頁、不推手機）；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人。</p>' +
       '<button type="button" class="btn" data-act="create" style="margin-top:12px">建立我的通知</button>' +
       '<div style="margin-top:16px"><label class="f" for="input-code">已有個人碼？貼上找回</label>' +
       '<div class="flex" style="margin-top:4px"><input id="input-code" type="text" placeholder="k 開頭的個人碼" autocomplete="off" style="flex:1;min-width:200px">' +
@@ -1951,7 +1953,7 @@ function renderNotify() {
       esc(g.name) + "</span>" + chips + "</div>";
   }).join("");
   let h = card("我的通知", "每個人各自一份，所有管道都能串接",
-    '<p class="small" style="margin-top:4px">這是你自己的通知訂閱，跟其他人的設定互不影響，也不能改別人的管道。五種管道任選開啟、串接自己的接收端：站內紀錄免串接；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人，不要把憑證貼到聊天或公開處。</p>' +
+    '<p class="small" style="margin-top:4px">這是你自己的通知訂閱，跟其他人的設定互不影響，也不能改別人的管道。五種管道任選開啟、串接自己的接收端：站內紀錄免串接（只記本頁、不推手機）；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人，不要把憑證貼到聊天或公開處。</p>' +
     '<div style="margin-top:12px;display:grid;gap:16px">' +
     '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
     '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知門檻（連續幾期）</p>' +
@@ -2039,13 +2041,17 @@ function renderNotify() {
   ).join(" · ");
   h += card(null, null,
     '<p style="margin:0 0 6px;font-size:14px;font-weight:700">我的通知紀錄</p>' +
+    '<p class="small" style="margin:0 0 6px">站內紀錄只出現在這裡，不會推到 Muse 聊天或手機；開著頁面即時更新。</p>' +
     (deliveries.length
-      ? '<ul class="rows">' + deliveries.map(x =>
-          '<li style="font-size:14px"><span style="font-weight:700">' + esc(x.name) + "</span> " +
+      ? '<ul class="rows">' + deliveries.map((x, i) =>
+          '<li' + (flashRecord && i === 0 ? ' class="flash"' : "") +
+          ' style="font-size:14px"><span style="font-weight:700">' + esc(x.name) + "</span> " +
+          (flashRecord && i === 0 ? '<span class="badge" style="background:var(--good)">剛收到</span> ' : "") +
           esc(x.mode) + (x.length ? " " + x.length + " 期（最新 " + esc(x.last) + "）" : "") +
           ' <span class="small">期號 ' + esc(x.period) + '</span><span class="small" style="display:block">' +
           fmtTime(x.at) + "（台北）· " + esc(resultText(x.results)) + "</span></li>").join("") + "</ul>"
-      : '<p class="meta">尚無紀錄。達你的門檻時會出現在這裡，延續每期各記一筆直到中斷。</p>'));
+      : '<p class="meta">尚無紀錄。達你的門檻時會出現在這裡，延續每期各記一筆直到中斷。</p>'),
+    "notify-records");
   el.innerHTML = h;
 }
 async function saveNotify() {
@@ -2278,13 +2284,20 @@ document.addEventListener("click", async e => {
     notifyMsg = "測試 " + name + " 中…"; notifyErr = ""; renderNotify();
     const { status, body } = await api("/api/me/test",
       { method: "POST", body: JSON.stringify({ channel: name }) });
-    if (body.ok) { notifyMsg = CH_LABEL[name] + " 測試已送出，請確認收到。"; notifyErr = ""; }
+    if (body.ok) {
+      notifyMsg = name === "inapp"
+        ? "站內紀錄測試已寫入下方「我的通知紀錄」，已捲到紀錄給你確認（不會推 Muse 聊天／手機）。"
+        : CH_LABEL[name] + " 測試已送出，請確認收到。";
+      notifyErr = ""; flashRecord = name === "inapp";
+    }
     else {
       notifyMsg = "";
       notifyErr = CH_LABEL[name] + " 測試失敗：" + (body.error || status) +
         "（先儲存設定；30 秒內只能測一次）";
     }
-    await loadMe(); renderNotify(); return;
+    await loadMe(); renderNotify();
+    if (flashRecord) $("notify-records")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
   }
   if (ds.act === "save") return saveNotify();
   if (ds.act === "link") {

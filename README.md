@@ -123,3 +123,13 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
   tests 補 claim 流程全過、sweep 76 PASS 不退步。
 - push_state.py 改讀本機 PUBLIC_COLLECTOR_TOKEN 推送，不再依賴
   custom.keno-collector 連接器；舊安全頁連接器不再需要。
+
+## 2026-12-24 07:27 更新：站內紀錄標籤不誤導＋測試當下可見
+- 使用者按「站內／Muse 聊天」測試通知回「沒收到」：根源是 inapp 只寫入
+  頁面下方「我的通知紀錄」（deliveries），不會推 Muse 聊天/手機，標籤誤導
+  且紀錄不在當下視野。實查訂閱者 1 人、07:26 推送 profiles=1，紀錄有寫入。
+- 修：管道改名「站內紀錄」，說明講清只記本頁、不推 Muse 聊天/手機、開著
+  頁面才即時更新；按測試通知後自動捲到 #notify-records 並高亮最新一筆
+  （「剛收到」徽章），訊息改「已寫入下方紀錄，已捲到紀錄給你確認」。
+- sweep 補站內標籤不誤導＋測試紀錄捲入視野案例，78 PASS / 0 FAIL；
+  test_worker 補頁面標籤/捲動斷言與 deliveries 內容斷言，全過。

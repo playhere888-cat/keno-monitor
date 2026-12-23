@@ -195,6 +195,11 @@ try {
   // 首頁含個人版與警語、無下注連結字樣
   const page = await (await worker.fetch(req("/", "GET"), env)).text();
   assert.ok(page.includes("我的通知") && page.includes("未滿 18 歲") && page.includes("著作財產權"));
+  assert.ok(page.includes("站內紀錄") && page.includes("不會推到 Muse 聊天"),
+    "站內管道須標明只記本頁、不推 Muse 聊天");
+  assert.ok(!page.includes("站內／Muse 聊天"), "不得再標「站內／Muse 聊天」誤導");
+  assert.ok(page.includes("notify-records") && page.includes("scrollIntoView"),
+    "站內測試後須捲到紀錄區讓使用者當下確認");
   assert.ok(!page.includes("sp6688"), "無投注站連結");
   // client script 語法防回歸（PAGE 模板跳脫錯誤曾致整頁空白）
   const clientScript = page.split("<script>")[1].split("</" + "script>")[0];
@@ -228,6 +233,8 @@ try {
   assert.equal(inappTest.status, 200);
   const aAfter = await (await worker.fetch(req("/api/me", "GET", a.code), env)).json();
   assert.ok(aAfter.profile.deliveries.length >= 1, "站內紀錄應有測試/通知");
+  assert.equal(aAfter.profile.deliveries[0].mode, "站內測試");
+  assert.equal(aAfter.profile.deliveries[0].results.inapp, "recorded");
   assert.equal(aAfter.profile.channels.inapp.enabled, true);
 } finally {
   globalThis.fetch = realFetch;

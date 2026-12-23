@@ -256,9 +256,17 @@ for (const width of WIDTHS) {
   await page.locator('button[data-test="discord"]').click(); await page.waitForTimeout(400);
   ok((await page.locator("#view-notify").innerText()).includes("30 秒"),
      `[${width}] 測試限流 30 秒`);
-  await page.locator('button[data-test="inapp"]').click(); await page.waitForTimeout(400);
-  ok((await page.locator("#view-notify").innerText()).includes("我的通知紀錄"),
-     `[${width}] 站內紀錄`);
+  await page.locator('button[data-test="inapp"]').click(); await page.waitForTimeout(900);
+  const notifyText = await page.locator("#view-notify").innerText();
+  ok(notifyText.includes("站內紀錄") && !notifyText.includes("站內／Muse 聊天") &&
+     notifyText.includes("不會推到 Muse 聊天"),
+     `[${width}] 站內標籤不誤導（只記本頁）`);
+  const recBox = await page.locator("#notify-records").boundingBox();
+  const vpH = page.viewportSize().height;
+  ok(recBox && recBox.y > -50 && recBox.y < vpH &&
+     (await page.locator("#notify-records").innerText()).includes("測試通知") &&
+     (await page.locator("#notify-records").innerText()).includes("剛收到"),
+     `[${width}] 站內測試紀錄捲入視野可見`, JSON.stringify(recBox));
   await clickText(page, "複製我的個人連結"); await page.waitForTimeout(200);
   const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "");
   ok(clip.includes("code=k"), `[${width}] 個人連結複製`);
