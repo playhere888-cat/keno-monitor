@@ -104,7 +104,8 @@ const KV = {
   async delete(k) { store.delete(k); },
   async list({ prefix }) { return { keys: [...store.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })) }; },
 };
-const env = { KV, COLLECTOR_TOKEN: "test-collector", TG_BOT_TOKEN: "111:shared-bot-token-aaaaaaaaaaaaaaaaaaaa" };
+const COLLECTOR = "test-collector-token-" + "a".repeat(20);
+const env = { KV, CLAIM_OPEN: "1", TG_BOT_TOKEN: "111:shared-bot-token-aaaaaaaaaaaaaaaaaaaa" };
 await KV.put("state", JSON.stringify(state));
 const sent = [];
 const realFetch = globalThis.fetch;
@@ -117,6 +118,23 @@ const req = (path, method, code, body) => new Request("https://x" + path, {
   body: body ? JSON.stringify(body) : undefined,
 });
 try {
+  // collector 認領制：窗口關閉拒、短 token 拒、認領一次、二次拒、KV 只存 hash
+  const closedEnv = { ...env, CLAIM_OPEN: "0" };
+  assert.equal((await worker.fetch(req("/api/collector/claim", "POST", null,
+    { token: COLLECTOR }), closedEnv)).status, 403);
+  assert.equal((await worker.fetch(req("/api/collector/claim", "POST", null,
+    { token: "short" }), env)).status, 400);
+  const claim = await worker.fetch(req("/api/collector/claim", "POST", null,
+    { token: COLLECTOR }), env);
+  assert.equal(claim.status, 200);
+  assert.ok(!(await KV.get("collector:token_hash")).includes(COLLECTOR), "KV 只存 hash");
+  assert.equal((await worker.fetch(req("/api/collector/claim", "POST", null,
+    { token: "other-token-" + "b".repeat(24) }), env)).status, 409);
+  // 錯誤 token 推 collector 擋下
+  assert.equal((await worker.fetch(new Request("https://x/api/collector/state", {
+    method: "POST", headers: { Authorization: "Bearer " + "wrong-token-" + "c".repeat(24),
+      "Content-Type": "application/json" }, body: JSON.stringify(state),
+  }), env)).status, 401);
   // 建立兩位訪客
   const a = await (await worker.fetch(req("/api/me/create", "POST", null, {}), env)).json();
   const b = await (await worker.fetch(req("/api/me/create", "POST", null, {}), env)).json();
@@ -154,7 +172,7 @@ try {
     "oregon.sum.size": { name: "Oregon 總和大小", same: 8, alt: 1, last: "大" },
     "taiwan.sum.size": { name: "台灣 總和大小", same: 9, alt: 1, last: "小" } } };
   const col = await worker.fetch(new Request("https://x/api/collector/state", {
-    method: "POST", headers: { Authorization: "Bearer test-collector", "Content-Type": "application/json" },
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR + "", "Content-Type": "application/json" },
     body: JSON.stringify(state2),
   }), env);
   const colBody = await col.json();
@@ -162,7 +180,7 @@ try {
   // 同狀態再推一次：去重不重發
   const before = sent.length;
   await worker.fetch(new Request("https://x/api/collector/state", {
-    method: "POST", headers: { Authorization: "Bearer test-collector", "Content-Type": "application/json" },
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR + "", "Content-Type": "application/json" },
     body: JSON.stringify(state2),
   }), env);
   assert.equal(sent.length, before);
@@ -189,7 +207,7 @@ try {
     analysis: { windows: [{ label: "半年", days: 183 }], computed_at: "x" } };
   const gz = await worker.fetch(new Request("https://x/api/collector/state", {
     method: "POST",
-    headers: { Authorization: "Bearer test-collector", "Content-Type": "application/json",
+    headers: { Authorization: "Bearer " + COLLECTOR + "", "Content-Type": "application/json",
                "Content-Encoding": "gzip" },
     body: gzipSync(JSON.stringify(gzState)),
   }), env);

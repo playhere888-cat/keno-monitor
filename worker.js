@@ -5,6 +5,8 @@
 // 本 Worker 只做顯示與逐訂閱者比對發送，不重算 streak。
 // 唯一保留差異：個人碼身分、每人串自己管道，不顯示擁有者摘要/憑證。
 // 憑證存 KV、UI 遮罩、API 永不回明文。無下注連結、不代下單。
+// collector 認領制：POST /api/collector/claim 僅 CLAIM_OPEN=1 且 KV 無 hash 時
+// 接受一次，只存 SHA-256 hash；auth 只比 KV hash，env COLLECTOR_TOKEN 不再使用。
 
 export const MIN_THRESHOLD = 3;
 export const MAX_THRESHOLD = 12;
@@ -373,9 +375,57 @@ async function dispatchPersonal(env, state) {
   return { profiles, notified };
 }
 
+
+// ---- collector 認領（claim-on-first-use，消除兩邊對字串） ----
+// KV 只存 token 的 SHA-256 hash；認領成功後 KV 有 hash 即永久拒絕再認領。
+// CLAIM_OPEN var 只在部署認領窗口短暫開 1，認領後推 0 關閉（雙保險）。
+export const COLLECTOR_HASH_KEY = "collector:token_hash";
+const CLAIM_MAX_ATTEMPTS = 5; // 每 IP 每 10 分鐘
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+export function validCollectorToken(t) {
+  return typeof t === "string" && t.length >= 32 && t.length <= 256 &&
+    /^[A-Za-z0-9_-]+$/.test(t);
+}
+
+async function collectorAuthorized(request, env) {
+  const m = /^Bearer\s+(\S+)$/.exec(request.headers.get("Authorization") || "");
+  if (!m || !validCollectorToken(m[1])) return false;
+  const stored = await env.KV.get(COLLECTOR_HASH_KEY);
+  if (!stored) return false;
+  return timingSafeEqual(await sha256hex(m[1]), stored);
+}
+
+async function handleCollectorClaim(request, env) {
+  if (String(env.CLAIM_OPEN) !== "1")
+    return Response.json({ ok: false, error: "claim_closed" }, { status: 403 });
+  if (await env.KV.get(COLLECTOR_HASH_KEY))
+    return Response.json({ ok: false, error: "already_claimed" }, { status: 409 });
+  const body = await request.json().catch(() => null);
+  if (!validCollectorToken(body?.token))
+    return Response.json({ ok: false, error: "bad_token" }, { status: 400 });
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const bucket = Math.floor(Date.now() / 600000);
+  const attemptKey = "claimattempt:" + (await sha256hex(ip)).slice(0, 16) + ":" + bucket;
+  const attempts = Number(await env.KV.get(attemptKey)) || 0;
+  if (attempts >= CLAIM_MAX_ATTEMPTS)
+    return Response.json({ ok: false, error: "too_many_claim_attempts" }, { status: 429 });
+  await env.KV.put(attemptKey, String(attempts + 1), { expirationTtl: 900 });
+  // 認領前再查一次，縮小並發窗口（KV 無 CAS，窗口靠 CLAIM_OPEN 短暫開啟控制）
+  if (await env.KV.get(COLLECTOR_HASH_KEY))
+    return Response.json({ ok: false, error: "already_claimed" }, { status: 409 });
+  await env.KV.put(COLLECTOR_HASH_KEY, await sha256hex(body.token));
+  return Response.json({ ok: true, claimed: true });
+}
+
 async function handleCollector(request, env) {
-  const auth = request.headers.get("Authorization") || "";
-  if (!env.COLLECTOR_TOKEN || auth !== `Bearer ${env.COLLECTOR_TOKEN}`)
+  if (!(await collectorAuthorized(request, env)))
     return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   let state = null;
   try {
@@ -2312,6 +2362,7 @@ export default {
     }
     if (url.pathname === "/api/health-check" && request.method === "GET")
       return handleHealthCheck(env);
+    if (url.pathname === "/api/collector/claim" && request.method === "POST") return handleCollectorClaim(request, env);
     if (url.pathname === "/api/collector/state" && request.method === "POST") return handleCollector(request, env);
     if (url.pathname === "/tg/webhook" && request.method === "POST") return handleTelegram(request, env);
     if (url.pathname.startsWith("/api/me")) return handlePersonal(request, env, url);

@@ -6,3 +6,6 @@ workers_dev = true
 [[kv_namespaces]]
 binding = "KV"
 id = "ad2b665d4f66438fa579aca6fb338637"
+
+[vars]
+CLAIM_OPEN = "1"

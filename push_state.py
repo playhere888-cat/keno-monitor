@@ -2,8 +2,9 @@
 """把 monitor.py 的 state.json＋history_rows 瘦身彙總後推到網頁版 Worker KV。
 彙總在 monitor 端算好（窗口/期數回測、策略摘要、模擬 episode 精簡編碼、
 當日統計），不推原始大歷史；payload 目標 <200KB、推送頻率 120 秒不變。
-憑證走 custom.keno-collector-v2 連接器（Bearer surrogate，token 不落本機明文）；
-連接器未註冊/失敗時靜默跳過（exit 0），不影響個人通知 hook。
+憑證為認領制 collector token：本機產生、存 notify_secrets.env
+（PUBLIC_COLLECTOR_TOKEN，chmod 600），Worker KV 只存 SHA-256 hash，
+使用者不用兩邊對字串、不用安全頁連接器。token 缺失時靜默跳過。
 PUBLIC_WORKER_URL 可由 notify_secrets.env 覆寫，預設正式站。"""
 import gzip, json, sys, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,6 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
-sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from notify_channels import load_secrets
 import monitor as mon
 
@@ -296,7 +296,12 @@ def report(obj):
         pass
 
 def main():
-    url = (load_secrets().get("PUBLIC_WORKER_URL") or DEFAULT_URL).rstrip("/")
+    secrets = load_secrets()
+    token = secrets.get("PUBLIC_COLLECTOR_TOKEN")
+    if not token:
+        report({"public_push": "no_collector_token"})
+        return 0
+    url = (secrets.get("PUBLIC_WORKER_URL") or DEFAULT_URL).rstrip("/")
     state = json.loads((BASE / "state.json").read_text(encoding="utf-8"))
     rows = None
     try:
@@ -310,14 +315,9 @@ def main():
         data=payload,
         headers={"Content-Type": "application/json",
                  "Content-Encoding": "gzip",
+                 "Authorization": f"Bearer {token}",
                  "User-Agent": "keno-monitor-collector/1.0"},
         method="POST")
-    try:
-        from dynamic_credentials import add_surrogate_to_request
-        add_surrogate_to_request(req, "custom.keno-collector-v2", allowed_hosts=[HOST])
-    except Exception as e:
-        report({"public_push": f"connector_unavailable: {type(e).__name__}"})
-        return 0
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as r:
             report({"public_push": "ok", "bytes": len(payload),
