@@ -471,7 +471,7 @@ async function handlePersonal(request, env, url) {
 
 const PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>彩球監測通知站（網頁版個人版）</title>
+<title>彩球監測通知站</title>
 <meta name="description" content="16 種大小單雙 streak 即時監控，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
 <style>
 *{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0b1220;color:#e8eef7;margin:0;padding:14px}
@@ -500,7 +500,7 @@ a{color:#7db3ff}.warncard{background:#3a1414;border-radius:14px;padding:14px;lin
 <div class="warncard"><b>18+ 警語</b> 未滿 18 歲請勿使用。本站僅供開獎資料監測、統計與模擬，不提供投注或下單服務；每期開獎獨立隨機，過去連續與回測結果不代表未來，任何策略均不保證獲利。<a href="#footer">完整聲明</a></div>
 <div class="tabs"><button id="tab-live" class="on">即時監控</button><button id="tab-stats">統計</button><button id="tab-analysis">分析</button><button id="tab-me">通知設定</button></div>
 
-<section id="view-live"><div class="grid" id="grid"></div></section>
+<section id="view-live"><div class="grid" id="kpi" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:12px"></div><div class="card"><b>5 遊戲最新期號</b><div id="games" class="meta">載入中…</div></div><div class="card"><b>16 種 streak（依最長排序）</b><div id="sorted" class="meta">載入中…</div></div><div class="grid" id="grid"></div></section>
 <section id="view-stats" class="hidden"><div class="card"><b>統計（近 300 期分布與最長連期）</b><div id="stats-body" class="meta">載入中…</div></div></section>
 <section id="view-analysis" class="hidden"><div class="card"><b>分析（回測：達連期後下一期反轉率）</b><div id="analysis-body" class="meta">載入中…</div></div></section>
 
@@ -578,6 +578,12 @@ async function load(){
     botUsername=s.bot_username;
     $('upd').textContent=s.updated_at?('更新於 '+s.updated_at.replace('T',' ').slice(0,16)+' 台北'):'尚無資料';
     $('tg-hint').innerHTML=botUsername?('共用 bot：<a href="https://t.me/'+esc(botUsername)+'">@'+esc(botUsername)+'</a>，先對它傳 /start，再填你的 chat_id。'):'共用 bot 尚未設定，請填自己的 bot token＋chat_id。';
+    const all=CATALOG.map(([id,name])=>{const st=(s.streams||{})[id]||{};return{name:st.name||name,len:Math.max(st.same||0,st.alt||0),same:st.same||0,alt:st.alt||0,last:st.last}}).sort((a,b)=>b.len-a.len);
+    const kpi=[['通知中（連7+）',all.filter(x=>x.len>=7).length],['接近門檻（連6）',all.filter(x=>x.len===6).length],['目前最長 streak',(all[0]?.len||0)+' 期'],['資料更新',(s.updated_at||'—').replace('T',' ').slice(5,16)]];
+    $('kpi').innerHTML=kpi.map(([k,v])=>'<div class="card" style="margin:0"><div class="meta">'+k+'</div><div class="big">'+esc(v)+'</div></div>').join('');
+    $('sorted').innerHTML=all.map(x=>'<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #22314e"><span>'+esc(x.name)+'・最新 '+esc(x.last)+'</span><b class="'+(x.len>=7?'warn':'')+'">'+x.len+'/7</b></div>').join('');
+    const gn={oregon:'Oregon Keno',taiwan:'台灣賓果賓果',greece:'希臘基諾彩',canada_w:'加拿大西部基諾彩',slovakia:'斯洛伐克基諾彩'};
+    $('games').innerHTML=Object.entries(s.latest||{}).map(([k,v])=>'<div style="padding:5px 0;border-bottom:1px solid #22314e">'+esc(gn[k]||k)+'・期號 '+esc(v.period)+(v.time?'・'+esc(String(v.time).slice(0,5)):'')+(v.super!=null?'・超級/BullsEye '+esc(v.super):'')+'<br>'+esc((v.numbers||[]).join(' '))+'</div>').join('')||'尚無資料';
     const g=$('grid'); g.innerHTML='';
     for(const [id,name] of CATALOG){
       const st=(s.streams||{})[id]||{name,same:0,alt:0,last:'—',recent:[]};
