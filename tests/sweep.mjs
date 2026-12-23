@@ -238,11 +238,13 @@ for (const width of WIDTHS) {
   ok((await page.locator("#view-analysis").innerText()).includes("回測實際觸發"),
      `[${width}] 模擬計算`);
   await checkPage(page, width, "分析");
-  // 通知設定：建立→設定→儲存→測試→限流→連結→刪除
-  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(200);
-  await clickText(page, "建立我的通知"); await page.waitForTimeout(300);
-  ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
-     `[${width}] 建立個人通知`);
+  // 通知設定：首次打開免建立（無帳號入口）→直接設定→自動儲存→測試→備份→取消
+  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(700);
+  const firstNotify = await page.locator("#view-notify").innerText();
+  ok(firstNotify.includes("通知門檻（連續幾期）") &&
+     !firstNotify.includes("建立我的通知") && !firstNotify.includes("個人碼") &&
+     !firstNotify.includes("找回"),
+     `[${width}] 首次打開免建立直接設定、無帳號入口`);
   const pwa = await page.evaluate(async () => {
     const m = await fetch("/manifest.webmanifest").then(r => r.json()).catch(() => null);
     const sw = await fetch("/sw.js").then(r => r.text()).catch(() => "");
@@ -270,9 +272,12 @@ for (const width of WIDTHS) {
   await clickText(page, "連 8 期");
   bs = await barState();
   ok(!bs.barHidden, `[${width}] 改設定後儲存列出現`);
-  await clickText(page, "連 7 期");
+  await page.waitForTimeout(1600);
   bs = await barState();
-  ok(bs.barHidden, `[${width}] 改回原設定儲存列自動收起`);
+  ok(bs.barHidden, `[${width}] 設定自動儲存後操作列收起`, JSON.stringify(bs));
+  await clickText(page, "連 7 期"); await page.waitForTimeout(1600);
+  bs = await barState();
+  ok(bs.barHidden, `[${width}] 改回連7自動儲存收起`);
   await clickText(page, "策略訊號"); await clickText(page, "倍投≤3手");
   await page.locator('button[data-channel="discord"]').click(); await page.waitForTimeout(150);
   await page.fill("#cred-discord-webhook",
@@ -308,15 +313,16 @@ for (const width of WIDTHS) {
   await page.waitForTimeout(3800);
   bs = await barState();
   ok(!bs.toast, `[${width}] 測試訊息自動消失`);
-  await clickText(page, "複製我的個人連結"); await page.waitForTimeout(200);
+  await page.locator("#view-notify details summary").click(); await page.waitForTimeout(150);
+  await clickText(page, "複製備份連結"); await page.waitForTimeout(200);
   const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "");
-  ok(clip.includes("code=k"), `[${width}] 個人連結複製`);
-  // 建立後重整：設定還在（個人碼不無故失效）
+  ok(clip.includes("code=k"), `[${width}] 進階備份連結複製`);
+  // 重整：裝置設定還在
   await page.reload({ waitUntil: "networkidle" }); await page.waitForTimeout(400);
   await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(300);
   ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
-     `[${width}] 建立後重整設定還在`);
-  // 壞的個人連結（格式對但不存在）不得清掉本機好碼：自動改用原本設定
+     `[${width}] 重整後裝置設定還在`);
+  // 壞的備份連結（格式對但不存在）不得清掉本機裝置身分：自動改用原本設定
   await page.goto(base + "/?code=k" + "0".repeat(32) + "&tab=notify",
     { waitUntil: "networkidle" });
   await page.waitForTimeout(2500);
@@ -332,15 +338,15 @@ for (const width of WIDTHS) {
   await checkPage(page, width, "通知設定");
   if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true });
     await page.screenshot({ path: path.join(SHOTS, `notify-${width}.png`), fullPage: false }); }
+  await page.locator("#view-notify details summary").click(); await page.waitForTimeout(150);
   await clickText(page, "取消訂閱"); await clickText(page, "確定取消訂閱");
   await page.waitForTimeout(300);
-  ok((await page.locator("#view-notify").innerText()).includes("建立我的通知"),
-     `[${width}] 刪除個人設定`);
-  // 錯誤個人碼
-  await page.fill("#input-code", "k" + "0".repeat(32));
-  await clickText(page, "找回我的設定"); await page.waitForTimeout(2600); // loadMe 重試 3 次
-  ok((await page.locator("#view-notify").innerText()).includes("個人碼無效"),
-     `[${width}] 錯誤個人碼提示`);
+  ok((await page.locator("#view-notify").innerText()).includes("已取消這台裝置的通知設定"),
+     `[${width}] 取消訂閱刪除裝置設定`);
+  await clickText(page, "重新開啟通知設定"); await page.waitForTimeout(700);
+  const reopened = await page.locator("#view-notify").innerText();
+  ok(reopened.includes("通知門檻（連續幾期）") && !reopened.includes("建立我的通知"),
+     `[${width}] 重新開啟免建立直接設定`);
   // 健康檢查
   await page.locator("#btn-health").click(); await page.waitForTimeout(500);
   const healthText = await page.locator("#view-health").innerText();
@@ -368,10 +374,9 @@ for (const width of WIDTHS) {
   await page.locator('#tabs button[data-tab="analysis"]').click(); await page.waitForTimeout(300);
   ok((await page.locator("#view-analysis").innerText()).includes("尚無分析資料"),
      "[empty] 分析無資料提示");
-  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(200);
-  await clickText(page, "建立我的通知"); await page.waitForTimeout(300);
+  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(700);
   ok((await page.locator("#view-notify").innerText()).includes("通知門檻"),
-     "[empty] 無資料仍可建立通知");
+     "[empty] 無資料仍可直接設定通知");
   await page.locator("#btn-health").click(); await page.waitForTimeout(500);
   ok((await page.locator("#view-health").innerText()).includes("警告"),
      "[empty] 健康檢查警告推送未接通");

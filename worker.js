@@ -3,7 +3,7 @@
 // 資料由既有 monitor.py（單一真相來源）每 2 分鐘推彙總狀態到 KV
 // （push_state.py slim()：live 與 analysis 分拆，gzip 傳輸）；
 // 本 Worker 只做顯示與逐訂閱者比對發送，不重算 streak。
-// 唯一保留差異：個人碼身分、每人串自己管道，不顯示擁有者摘要/憑證。
+// 唯一保留差異：裝置自動身分（無帳號入口）、每人串自己管道，不顯示擁有者摘要/憑證。
 // 憑證存 KV、UI 遮罩、API 永不回明文。無下注連結、不代下單。
 // collector 認領制：POST /api/collector/claim 僅 CLAIM_OPEN=1 且 KV 無 hash 時
 // 接受一次，只存 SHA-256 hash；auth 只比 KV hash，env COLLECTOR_TOKEN 不再使用。
@@ -767,7 +767,8 @@ async function handlePersonalCreate(request, env) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   const ipKey = "ipcreate:" + (await sha256hex(ip)).slice(0, 16) + ":" + taipeiDate();
   const made = Number(await env.KV.get(ipKey)) || 0;
-  if (made >= 5) return Response.json({ ok: false, error: "too_many_profiles_today" }, { status: 429 });
+  // 自動裝置身分：同網路多裝置共用額度，放寬但仍防濫建
+  if (made >= 20) return Response.json({ ok: false, error: "too_many_profiles_today" }, { status: 429 });
   const code = generateCode();
   const key = await profileKey(code);
   const profile = { settings: normalizePersonal({}),
@@ -2003,7 +2004,7 @@ function simulatorHtml() {
     esc(scopeName) + " · 連 " + simSel.entryN + " 期進場</span></h3>" + result);
 }
 
-// ---- 通知設定（我的通知：個人碼身分、串自己管道） ----
+// ---- 通知設定（我的通知：裝置自動身分、串自己管道） ----
 const codeKey = "keno-personal-code";
 const normCode = v => { const c = String(v || "").trim().toLowerCase();
   return /^k[0-9a-f]{32}$/.test(c) ? c : ""; };
@@ -2025,6 +2026,7 @@ let creds = {};           // 待送憑證輸入（不回填明文）
 let clears = {};          // 清除已存憑證標記
 let notifyMsg = "", notifyErr = "", confirmDelete = false, startMsg = "", flashRecord = false;
 let savedSnapshot = "", msgTimer = null, errTimer = null;
+let lastLoadStatus = 0, profileLoading = false, autoSaveTimer = null, saving = false;
 // 儲存/測試訊息短暫顯示後自動消失（只移除 toast，不重繪打斷輸入）
 function setNotifyMsg(msg, ms = 3500) {
   notifyMsg = msg; clearTimeout(msgTimer);
@@ -2064,20 +2066,48 @@ function resetDraft() {
 }
 async function loadMe() {
   if (!code) { profile = null; resetDraft(); return false; }
-  // KV 最終一致/暫時錯誤會短暫 404：重試，且永遠不因讀不到就清掉本機個人碼
+  // KV 最終一致/暫時錯誤會短暫 404：重試，且永遠不因讀不到就清掉本機裝置身分
   let status = 0;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const r = await api("/api/me"); status = r.status;
-      if (status === 200) { profile = r.body.profile; startMsg = ""; resetDraft(); return true; }
+      if (status === 200) { profile = r.body.profile; startMsg = "";
+        lastLoadStatus = 200; resetDraft(); return true; }
     } catch { status = 0; }
     if (attempt < 2) await new Promise(res => setTimeout(res, 600 * (attempt + 1)));
   }
-  profile = null;
+  profile = null; lastLoadStatus = status;
   startMsg = (status === 404 || status === 401)
-    ? "個人碼無效或設定已刪除，請重新建立，或貼上正確的個人碼找回。（輸入的碼已保留，可重整再試；有個人連結請用連結開啟）"
-    : "暫時讀不到設定，個人碼已保留，請重整再試。";
+    ? "這台裝置的舊設定已不存在，將自動準備一份新的。"
+    : "暫時讀不到這台裝置的設定，請重試。";
   resetDraft(); return false;
+}
+// 公開版無帳號入口：第一次打開通知設定，自動建立這台裝置的身分與設定
+async function ensureProfile() {
+  if (profile || profileLoading) return;
+  profileLoading = true; renderNotify();
+  try {
+    if (code && await loadMe()) { storeCode(code); return; }
+    if (code && lastLoadStatus !== 404 && lastLoadStatus !== 401) return; // 暫時錯誤不另建，避免遺失原設定/推播
+    const { status, body } = await api("/api/me/create", { method: "POST", body: "{}" });
+    if (status === 200) {
+      code = body.code; storeCode(code);
+      profile = body.profile; resetDraft(); startMsg = "";
+    } else {
+      startMsg = body.error === "too_many_profiles_today"
+        ? "今天這個網路新增的裝置太多，請明天再試。"
+        : "通知設定準備失敗，請重試。";
+    }
+  } catch { startMsg = "通知設定準備失敗，請重試。"; }
+  finally { profileLoading = false; renderNotify(); renderLive(); }
+}
+const credsPending = () =>
+  Object.values(creds).some(v => String(v || "").trim()) ||
+  Object.values(clears).some(Boolean);
+function scheduleAutoSave() {
+  if (!profile || saving || !isDirty() || credsPending()) return;
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => { if (isDirty() && !credsPending()) saveNotify(true); }, 700);
 }
 const CH_LABEL = { inapp: "站內紀錄", discord: "Discord", line: "LINE",
                    telegram: "Telegram", whatsapp: "WhatsApp" };
@@ -2221,13 +2251,13 @@ function channelCard(name) {
 function renderNotify() {
   const el = $("view-notify");
   if (!profile) {
-    el.innerHTML = card("我的通知", "每個人各自一份，互不影響",
-      '<p class="small" style="margin-top:4px">不用註冊帳號。按建立會給你一組個人碼，碼就是鑰匙：你的設定存在伺服器，換手機或清除瀏覽資料時，用個人連結找回。建立後請複製個人連結存到備忘錄備份，不要傳給別人。通知在哪收到：站內紀錄只在這頁看、手機不跳；Discord／LINE／Telegram／WhatsApp 串你自己的，手機跳通知。</p>' +
-      '<button type="button" class="btn" data-act="create" style="margin-top:12px">建立我的通知（不用帳號）</button>' +
-      '<div style="margin-top:16px"><label class="f" for="input-code">已有個人碼？貼上找回設定</label>' +
-      '<div class="flex" style="margin-top:4px"><input id="input-code" type="text" placeholder="k 開頭的個人碼" autocomplete="off" style="flex:1;min-width:200px">' +
-      '<button type="button" class="btn alt" data-act="restore">找回我的設定</button></div></div>' +
-      (startMsg ? '<p class="msg err">' + esc(startMsg) + "</p>" : ""));
+    el.innerHTML = card("我的通知", "這台裝置的設定，別人看不到也改不了",
+      '<p class="small" style="margin-top:4px">' +
+      (profileLoading ? "正在準備你的通知設定，不用註冊、不用建立帳號…"
+        : startMsg || "正在準備你的通知設定…") + "</p>" +
+      (startMsg && !profileLoading
+        ? '<button type="button" class="btn" data-act="retry-profile" style="margin-top:12px">' +
+          (startMsg.startsWith("已取消") ? "重新開啟通知設定" : "重試") + "</button>" : ""));
     return;
   }
   const d = draft;
@@ -2243,10 +2273,8 @@ function renderNotify() {
     return '<div class="flex" style="align-items:center"><span style="width:112px;flex:none;font-size:14px;font-weight:700">' +
       esc(g.name) + "</span>" + chips + "</div>";
   }).join("");
-  let h = card("我的通知", "每個人各自一份，互不影響",
-    (localStorage.getItem("keno-link-copied") ? ""
-      : '<p style="margin:0 0 8px;padding:10px 12px;border-radius:12px;background:var(--alert-bg);color:var(--alert);font-size:14px;font-weight:700">還沒備份個人連結：換手機或清除瀏覽資料會找不回設定，請按下方「複製我的個人連結」存到備忘錄。</p>') +
-    '<p class="small" style="margin-top:4px">這是你的個人通知，別人看不到也改不了。個人碼就是鑰匙，個人連結請存備忘錄備份、不要傳給別人。通知在哪收到：站內紀錄只在這頁下方看、手機不跳；Discord／LINE／Telegram／WhatsApp 串你自己的，手機跳通知。憑證只存在伺服器、畫面遮罩，不要把憑證貼到聊天或公開處。</p>' +
+  let h = card("我的通知", "這台裝置的設定，別人看不到也改不了",
+    '<p class="small" style="margin-top:4px">不用帳號，打開直接改，設定自動儲存在這台裝置。通知在哪收到：站內紀錄在這頁下方看，開啟「手機跳通知」後鎖屏也會跳；Discord／LINE／Telegram／WhatsApp 串你自己的，手機跳通知。憑證只存在伺服器、畫面遮罩，不要把憑證貼到聊天或公開處。</p>' +
     '<div style="margin-top:12px;display:grid;gap:16px">' +
     '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
     '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知門檻（連續幾期）</p>' +
@@ -2316,19 +2344,22 @@ function renderNotify() {
       ? '<p style="margin-top:12px;font-size:14px;color:var(--alert)">目前沒有任何種別會通知（全部只顯示或都不）。</p>' : "") +
     (displayCount === 0
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有任何種別會顯示在即時監控（含下方監測卡）。</p>' : ""));
-  // 個人連結/取消訂閱：一般卡片，不吸底擋畫面
-  h += card("個人連結與訂閱", null,
-    '<div class="flex" style="margin-top:4px">' +
-    '<button type="button" class="btn alt" data-act="link">複製我的個人連結（備份）</button>' +
+  // 換手機備份/取消訂閱：藏進階摺疊，不擋主要流程
+  h += card(null, null,
+    '<details' + (confirmDelete ? " open" : "") + '><summary style="cursor:pointer;font-size:14px;font-weight:700;color:var(--dim)">進階：換手機備份／取消訂閱</summary>' +
+    '<p class="small" style="margin-top:8px">換手機或清除瀏覽資料前，複製備份連結到新手機開啟，就能接回這份設定。連結不要傳給別人。</p>' +
+    '<div class="flex" style="margin-top:8px">' +
+    '<button type="button" class="btn alt" data-act="link">複製備份連結（換手機用）</button>' +
     (confirmDelete
       ? '<span style="font-size:14px;font-weight:700;color:var(--alert)">確定取消訂閱？各管道已存憑證與紀錄會一併刪除。</span>' +
         '<button type="button" class="btn danger" data-act="delete-confirm">確定取消訂閱</button>' +
         '<button type="button" class="btn alt" data-act="delete-cancel">先不要</button>'
-      : '<button type="button" class="btn alt" data-act="delete">取消訂閱（刪除我的設定）</button>') +
-    "</div>");
+      : '<button type="button" class="btn alt" data-act="delete">取消訂閱（刪除這台裝置的設定）</button>') +
+    "</div></details>");
   // 儲存列：只有未儲存變更時才出現，儲存成功自動收起
   h += '<div class="stickybar" id="save-bar"' + (isDirty() ? "" : " hidden") + '>' +
-    '<span style="font-size:14px;font-weight:700">有未儲存的變更</span>' +
+    '<span style="font-size:14px;font-weight:700">' +
+    (credsPending() ? "憑證填好按儲存" : "有變更，自動儲存中…") + "</span>" +
     '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知</button>' +
     '<button type="button" class="btn alt" data-act="discard">還原</button>' +
     "</div>" +
@@ -2352,9 +2383,14 @@ function renderNotify() {
       : '<p class="meta">尚無紀錄。達你的門檻時會出現在這裡，延續每期各記一筆直到中斷。</p>'),
     "notify-records");
   el.innerHTML = h;
+  scheduleAutoSave();
 }
-async function saveNotify() {
+async function saveNotify(auto = false) {
+  if (saving || !draft) return;
+  saving = true; clearTimeout(autoSaveTimer);
   draft.dailyCap = Number($("f-cap")?.value) || draft.dailyCap;
+  const sent = JSON.stringify({ d: draft, c: draftChannels });
+  const sentCreds = JSON.stringify({ creds, clears });
   const channels = {};
   for (const name of ["inapp", "discord", "line", "telegram", "whatsapp"]) {
     channels[name] = { enabled: !!draftChannels[name] };
@@ -2364,14 +2400,22 @@ async function saveNotify() {
   const { status, body } = await api("/api/me", { method: "PUT",
     body: JSON.stringify({ settings: draft, channels }) });
   if (status === 200) {
+    const cur = { draft, draftChannels, creds, clears };
     profile = body.profile; resetDraft();
+    if (JSON.stringify({ d: cur.draft, c: cur.draftChannels }) !== sent ||
+        JSON.stringify({ creds: cur.creds, clears: cur.clears }) !== sentCreds) {
+      const snap = savedSnapshot;  // 儲存途中又改了：保留新變更，操作列繼續顯示
+      draft = cur.draft; draftChannels = cur.draftChannels;
+      creds = cur.creds; clears = cur.clears; savedSnapshot = snap;
+    }
     setNotifyErr("");
-    setNotifyMsg(draft.enabled
-      ? "已儲存 ✓ 達門檻會送到已串接的管道"
-      : "已儲存 ✓ 個人通知目前關閉");
+    setNotifyMsg(auto ? "已自動儲存 ✓"
+      : draft.enabled ? "已儲存 ✓ 達門檻會送到已串接的管道"
+      : "已儲存 ✓ 個人通知目前關閉", auto ? 1600 : 3500);
   } else {
     setNotifyMsg(""); setNotifyErr("儲存失敗：" + (body.error || status));
   }
+  saving = false;
   renderNotify(); renderLive();
 }
 
@@ -2454,6 +2498,7 @@ function show(next) {
   $("view-health").classList.toggle("hidden", tab !== "health");
   $("btn-health").textContent = tab === "health" ? "返回即時監控" : "健康檢查";
   if (tab === "stats" || tab === "analysis") ensureAnalysis();
+  if (tab === "notify") ensureProfile();
   if (tab === "health") renderHealth();
   window.scrollTo({ top: 0 });
 }
@@ -2530,31 +2575,7 @@ document.addEventListener("click", async e => {
   }
   if (ds.act === "push-on") return enablePush();
   if (ds.act === "push-off") return disablePush();
-  if (ds.act === "create") {
-    const { status, body } = await api("/api/me/create", { method: "POST", body: "{}" });
-    if (status === 200) {
-      code = body.code; storeCode(code);
-      localStorage.removeItem("keno-link-copied");
-      profile = body.profile; resetDraft();
-      setNotifyMsg("建立完成，預設連 7 期。現在就按「複製我的個人連結」存到備忘錄，換手機或清除瀏覽資料靠它找回，遺失無法復原。", 9000);
-      setNotifyErr(""); renderNotify(); renderLive();
-    } else { startMsg = "建立失敗：" + (body.error === "too_many_profiles_today"
-        ? "今天建立次數已達上限（同網路每天 5 次），明天再試，或貼上原個人碼找回。"
-        : (body.error || status)); renderNotify(); }
-    return;
-  }
-  if (ds.act === "restore") {
-    const cand = normCode($("input-code").value);
-    if (!cand) { startMsg = "個人碼格式不對（k 開頭加 32 位英數），請檢查後再貼一次。";
-      renderNotify(); return; }
-    const prevCode = code, prevProfile = profile;
-    code = cand;
-    if (await loadMe()) { storeCode(code); }
-    else if (prevProfile) { code = prevCode; profile = prevProfile; resetDraft();
-      setNotifyErr("貼上的個人碼無效，已保留你原本的設定。"); }
-    else storeCode(code); // 可能是 KV 延遲，保留碼讓重整再試
-    renderNotify(); renderLive(); return;
-  }
+  if (ds.act === "retry-profile") { startMsg = ""; return ensureProfile(); }
   if (!draft) return;
   if (ds.toggle) { draft[ds.toggle] = !draft[ds.toggle]; return renderNotify(); }
   if (ds.threshold) { draft.threshold = Number(ds.threshold);
@@ -2626,8 +2647,8 @@ document.addEventListener("click", async e => {
     const link = location.origin + location.pathname + "?code=" + code + "&tab=notify";
     try { await navigator.clipboard.writeText(link);
       localStorage.setItem("keno-link-copied", "1");
-      setNotifyMsg("個人連結已複製，存到自己的備忘錄，不要傳給別人。"); setNotifyErr(""); }
-    catch { setNotifyMsg("你的個人連結：" + link, 20000); setNotifyErr(""); }
+      setNotifyMsg("備份連結已複製，換手機時用它開啟，不要傳給別人。"); setNotifyErr(""); }
+    catch { setNotifyMsg("你的備份連結：" + link, 20000); setNotifyErr(""); }
     return renderNotify();
   }
   if (ds.act === "delete") { confirmDelete = true; return renderNotify(); }
@@ -2636,6 +2657,7 @@ document.addEventListener("click", async e => {
     await api("/api/me", { method: "DELETE" });
     code = ""; clearCode();
     profile = null; resetDraft(); setNotifyMsg(""); setNotifyErr("");
+    startMsg = "已取消這台裝置的通知設定，推播也已停止。";
     renderNotify(); renderLive(); return;
   }
 });
@@ -2648,7 +2670,7 @@ document.addEventListener("click", e => {
 document.addEventListener("input", e => {
   const t = e.target;
   if (t.dataset.cred) { creds[t.dataset.cred] = t.value; syncSaveBar(); }
-  if (t.id === "f-cap" && draft) { draft.dailyCap = Number(t.value) || draft.dailyCap; syncSaveBar(); }
+  if (t.id === "f-cap" && draft) { draft.dailyCap = Number(t.value) || draft.dailyCap; syncSaveBar(); scheduleAutoSave(); }
   if (t.dataset.sim) {
     simSel[t.dataset.sim] = t.value;
     clearTimeout(window.__simT);
@@ -2680,7 +2702,7 @@ document.addEventListener("submit", e => {
   if (!(await loadMe()) && urlCode && storedCode && urlCode !== storedCode) {
     code = storedCode;
     if (await loadMe())
-      startMsg = "連結裡的個人碼無效，已改用這台裝置原本的設定。";
+      startMsg = "備份連結已失效，已改用這台裝置原本的設定。";
   }
   if (profile && code) storeCode(code);
   await refreshPushState();

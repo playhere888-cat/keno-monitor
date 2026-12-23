@@ -199,10 +199,11 @@ try {
   assert.ok(page.includes("站內紀錄") && page.includes("不會推到 Muse 聊天"),
     "站內管道須標明只記本頁、不推 Muse 聊天");
   assert.ok(!page.includes("站內／Muse 聊天"), "不得再標「站內／Muse 聊天」誤導");
-  assert.ok(page.includes("還沒備份個人連結") && page.includes("keno-link-copied"),
-    "未備份個人連結須主動提醒");
+  assert.ok(!page.includes("建立我的通知") && !page.includes("個人碼") &&
+    page.includes("ensureProfile") && page.includes("進階：換手機備份"),
+    "公開版無帳號入口：自動裝置身分、備份藏進階");
   assert.ok(!page.includes("localStorage.removeItem(codeKey);\n    startMsg"),
-    "loadMe 不得因讀不到就清掉本機個人碼");
+    "loadMe 不得因讀不到就清掉本機裝置身分");
   assert.ok(page.includes("notify-records") && page.includes("scrollIntoView"),
     "站內測試後須捲到紀錄區讓使用者當下確認");
   assert.ok(!page.includes("sp6688"), "無投注站連結");
