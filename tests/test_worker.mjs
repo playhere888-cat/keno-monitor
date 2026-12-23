@@ -157,6 +157,9 @@ try {
   assert.equal(bGet.profile.channels.discord.configured, false);
   // 錯誤個人碼擋下
   assert.equal((await worker.fetch(req("/api/me", "GET", "k" + "0".repeat(32)), env)).status, 404);
+  // 個人碼貼上容錯：大寫＋前後空白仍可找回
+  assert.equal((await worker.fetch(req("/api/me", "GET",
+    " " + a.code.toUpperCase() + " "), env)).status, 200);
   // 測試通知 + 30 秒限流
   const t1 = await worker.fetch(req("/api/me/test", "POST", a.code, { channel: "discord" }), env);
   assert.equal(t1.status, 200);

@@ -271,8 +271,9 @@ export function generateCode() {
 }
 
 async function profileKey(code) {
-  if (!/^k[0-9a-f]{32}$/.test(code || "")) return null;
-  return "me:" + await sha256hex(code);
+  const normalized = String(code || "").trim().toLowerCase();
+  if (!/^k[0-9a-f]{32}$/.test(normalized)) return null;
+  return "me:" + await sha256hex(normalized);
 }
 
 function taipeiDate(d = new Date()) {
@@ -1863,7 +1864,8 @@ async function loadMe() {
   if (!code) { profile = null; resetDraft(); return; }
   const { status, body } = await api("/api/me");
   if (status === 200) { profile = body.profile; startMsg = ""; }
-  else { profile = null; startMsg = "個人碼無效或設定已刪除，請重新建立。"; }
+  else { profile = null; code = ""; localStorage.removeItem(codeKey);
+    startMsg = "個人碼無效或設定已刪除，請重新建立，或貼上正確的個人碼找回。"; }
   resetDraft();
 }
 const CH_LABEL = { inapp: "站內／Muse 聊天", discord: "Discord", line: "LINE",
@@ -2224,11 +2226,13 @@ document.addEventListener("click", async e => {
       profile = body.profile; resetDraft();
       notifyMsg = "建立完成，預設連 7 期。請按「複製我的個人連結」存好，換手機靠它找回。";
       notifyErr = ""; renderNotify(); renderLive();
-    } else { startMsg = "建立失敗：" + (body.error || status); renderNotify(); }
+    } else { startMsg = "建立失敗：" + (body.error === "too_many_profiles_today"
+        ? "今天建立次數已達上限（同網路每天 5 次），明天再試，或貼上原個人碼找回。"
+        : (body.error || status)); renderNotify(); }
     return;
   }
   if (ds.act === "restore") {
-    code = $("input-code").value.trim();
+    code = $("input-code").value.trim().toLowerCase();
     localStorage.setItem(codeKey, code);
     await loadMe(); renderNotify(); renderLive(); return;
   }
