@@ -35,10 +35,13 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
    由大拇哥推本資料夾（worker.js、wrangler.toml、README、tests）。
 2. ✅ Cloudflare Workers Builds 專案 `keno-monitor` 已連 repo（首次部署因 KV id 佔位失敗，預期）。
 3. ✅ KV namespace `keno-public` 已建，id 已填回 wrangler.toml（binding 名稱 KV）並推送，自動重新部署。
-4. Worker Secrets（後台填，不進聊天）：COLLECTOR_TOKEN 必填——自訂一組
-   長隨機字串，並用安全頁交給大拇哥存本機 notify_secrets.env
-   （PUBLIC_COLLECTOR_TOKEN）；TG_BOT_TOKEN／TG_WEBHOOK_SECRET／
-   TG_BOT_USERNAME 選填（共用 Telegram bot，沒有也能用個人自己的 bot）。
+4. ✅ collector token 改認領制（2026-12-23）：使用者不用再填
+   COLLECTOR_TOKEN、不用安全頁連接器。POST /api/collector/claim 僅在
+   wrangler vars CLAIM_OPEN=1 且 KV 無 hash 時接受一次，KV 只存
+   SHA-256 hash，auth 只比 KV hash（env COLLECTOR_TOKEN 已移除不用，
+   後台舊 secret 不一致也不影響）。本機 claim_collector.py 產生 token
+   存 notify_secrets.env（chmod 600）並認領，認領後 CLAIM_OPEN 推 0
+   關閉窗口。TG_BOT_TOKEN／TG_WEBHOOK_SECRET／TG_BOT_USERNAME 選填。
 5. 把 workers.dev 網址告訴大拇哥：大拇哥填本機 PUBLIC_WORKER_URL，
    hook 每 2 分鐘自動推送，公開頁即有即時資料；再實測建立個人設定＋
    測試通知送達後，才算上線。
@@ -112,3 +115,11 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
   inapp 誤關站內紀錄。
 - 推送 401 仍在（push.log 最後 2026-12-23 22:55 http_401）：COLLECTOR_TOKEN
   兩邊不一致待使用者處理，UI 不依賴推送先行，本機以真實 state 渲染驗證。
+
+## 2026-12-23 23:19 更新：collector token 認領制上線
+- 使用者「改新的」：兩邊對字串多輪 401，改架構消除對字串步驟。
+  claim-on-first-use 已部署並認領成功（claim http_200），隨即推
+  CLAIM_OPEN=0 關閉窗口；二次認領拒（409）、錯誤 token 401、
+  tests 補 claim 流程全過、sweep 76 PASS 不退步。
+- push_state.py 改讀本機 PUBLIC_COLLECTOR_TOKEN 推送，不再依賴
+  custom.keno-collector 連接器；舊安全頁連接器不再需要。
