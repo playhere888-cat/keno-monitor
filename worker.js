@@ -239,7 +239,8 @@ export function publicProfile(profile) {
   }
   return { settings: normalizePersonal(profile.settings), channels,
            deliveries: (profile.deliveries || []).slice(0, 30),
-           createdAt: profile.createdAt || null };
+           createdAt: profile.createdAt || null,
+           pushSubs: Array.isArray(profile.pushSubs) ? profile.pushSubs.length : 0 };
 }
 
 // 合併前端送來的管道設定：空字串=保留原值、null=清除、非空=更新（驗證格式）。
@@ -316,6 +317,102 @@ async function tgSend(env, chatId, text) {
   return sendTelegramCfg(env, { chatId }, text);
 }
 
+// ---- Web Push（PWA 手機跳通知）：VAPID + RFC8291 aes128gcm ----
+// VAPID 私鑰只存 KV（push:vapid），由 collector 認證端點寫入，不進 repo/聊天。
+export const VAPID_KV_KEY = "push:vapid";
+export function b64urlEncode(bytes) {
+  let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+export function b64urlDecode(str) {
+  const s = String(str).replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(s + "=".repeat((4 - s.length % 4) % 4));
+  return Uint8Array.from(bin, c => c.charCodeAt(0));
+}
+async function hkdf(ikm, salt, info, len) {
+  const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt, info: new TextEncoder().encode(info) }, key, len * 8));
+}
+export async function encryptPushPayload(subscription, payloadText) {
+  const receiverPub = b64urlDecode(subscription.keys.p256dh);
+  const auth = b64urlDecode(subscription.keys.auth);
+  const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const senderPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const receiverKey = await crypto.subtle.importKey("raw", receiverPub,
+    { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "ECDH", public: receiverKey }, eph.privateKey, 256));
+  const info = new Uint8Array([...new TextEncoder().encode("WebPush: info\0"),
+    ...receiverPub, ...senderPub]);
+  const ikmKey = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
+  const ikm = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: auth, info }, ikmKey, 256));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(ikm, salt, "Content-Encoding: aes128gcm\0", 16);
+  const nonce = await hkdf(ikm, salt, "Content-Encoding: nonce\0", 12);
+  const plain = new Uint8Array([...new TextEncoder().encode(payloadText), 2]);
+  const aesKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce }, aesKey, plain));
+  const header = new Uint8Array(16 + 4 + 1 + senderPub.length);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, 4096);
+  header[20] = senderPub.length;
+  header.set(senderPub, 21);
+  return new Uint8Array([...header, ...cipher]);
+}
+async function vapidJwt(env, endpoint) {
+  const vapid = await env.KV.get(VAPID_KV_KEY, "json");
+  if (!vapid?.publicKey || !vapid?.privateJwk) return null;
+  const enc = o => b64urlEncode(new TextEncoder().encode(JSON.stringify(o)));
+  const unsigned = enc({ typ: "JWT", alg: "ES256" }) + "." + enc({
+    aud: new URL(endpoint).origin,
+    exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    sub: "https://keno-monitor.playhere888.workers.dev/",
+  });
+  const key = await crypto.subtle.importKey("jwk", vapid.privateJwk,
+    { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key,
+    new TextEncoder().encode(unsigned));
+  return { jwt: unsigned + "." + b64urlEncode(sig), publicKey: vapid.publicKey };
+}
+export async function sendWebPush(env, subscription, payload) {
+  const v = await vapidJwt(env, subscription.endpoint);
+  if (!v) return { ok: false, status: 0, error: "vapid_not_configured" };
+  const body = await encryptPushPayload(subscription, JSON.stringify(payload));
+  const r = await fetch(subscription.endpoint, { method: "POST", body,
+    headers: { "Authorization": `vapid t=${v.jwt}, k=${v.publicKey}`,
+      "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream",
+      "TTL": "3600", "Urgency": "high" } });
+  return { ok: r.status === 201 || r.ok, status: r.status,
+           gone: r.status === 404 || r.status === 410,
+           error: r.ok ? null : "push_http_" + r.status };
+}
+// 對個人訂閱的所有裝置發 Web Push；失效訂閱（404/410）自動清理。
+export async function sendPushToProfile(env, profile, payload) {
+  const subs = Array.isArray(profile.pushSubs) ? profile.pushSubs : [];
+  let sent = 0, failed = 0; const keep = [];
+  for (const sub of subs) {
+    let res;
+    try { res = await sendWebPush(env, sub, payload); }
+    catch (e) { res = { ok: false, error: String(e).slice(0, 80) }; }
+    if (res.ok) { sent++; keep.push(sub); }
+    else if (res.gone) { failed++; /* 清理失效訂閱 */ }
+    else { failed++; keep.push(sub); }
+  }
+  profile.pushSubs = keep;
+  return { sent, failed, subs: subs.length, removed: subs.length - keep.length };
+}
+export function validPushSubscription(sub) {
+  try {
+    const u = new URL(sub?.endpoint || "");
+    return u.protocol === "https:" &&
+      b64urlDecode(sub.keys.p256dh).length === 65 &&
+      b64urlDecode(sub.keys.auth).length >= 16;
+  } catch { return false; }
+}
+
 // 逐個人訂閱者派送：每管道獨立去重與狀態，失敗不影響他人/他管道。
 // 站內（inapp）寫入個人通知紀錄（deliveries），同空間版「我的通知紀錄」。
 async function dispatchPersonal(env, state) {
@@ -341,7 +438,12 @@ async function dispatchPersonal(env, state) {
       const pending = hits.filter(h => !sentCh.has(h.key));
       if (!pending.length) { results[name] = "recorded"; continue; }
       if (name === "inapp") {
-        results[name] = "recorded";
+        const push = await sendPushToProfile(env, profile, {
+          title: "🎱 彩球監測通知",
+          body: pending.map(h => `${h.name}：${h.mode} ${h.length} 期（最新 ${h.last}）`).join("\n"),
+          url: "/?tab=notify", tag: "keno-" + pending[0].key,
+        }).catch(() => ({ sent: 0, removed: 0 }));
+        results[name] = push.sent > 0 ? "sent" : "recorded";
         anyOk = true; dirty = true;
         profile.sentByChannel[name] = [...sentCh, ...pending.map(h => h.key)].slice(-300);
         continue;
@@ -702,6 +804,24 @@ async function handlePersonal(request, env, url) {
     await env.KV.delete(key);
     return Response.json({ ok: true, deleted: true });
   }
+  if (url.pathname === "/api/me/push" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!validPushSubscription(body?.subscription))
+      return Response.json({ ok: false, error: "bad_subscription" }, { status: 400 });
+    const sub = { endpoint: body.subscription.endpoint,
+      keys: { p256dh: body.subscription.keys.p256dh, auth: body.subscription.keys.auth },
+      at: new Date().toISOString() };
+    profile.pushSubs = [sub, ...(profile.pushSubs || [])
+      .filter(x => x.endpoint !== sub.endpoint)].slice(0, 5);
+    await env.KV.put(key, JSON.stringify(profile));
+    return Response.json({ ok: true, pushSubs: profile.pushSubs.length });
+  }
+  if (url.pathname === "/api/me/push" && request.method === "DELETE") {
+    const body = await request.json().catch(() => ({}));
+    profile.pushSubs = (profile.pushSubs || []).filter(x => x.endpoint !== body?.endpoint);
+    await env.KV.put(key, JSON.stringify(profile));
+    return Response.json({ ok: true, pushSubs: profile.pushSubs.length });
+  }
   if (url.pathname === "/api/me/test" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
     const name = body.channel;
@@ -716,12 +836,18 @@ async function handlePersonal(request, env, url) {
     if (now - (profile.lastTestAt[name] || 0) < TEST_COOLDOWN_MS)
       return Response.json({ ok: false, error: "rate_limited_30s" }, { status: 429 });
     profile.lastTestAt[name] = now;
-    let res;
+    let res, push = null;
     if (name === "inapp") {
+      push = await sendPushToProfile(env, profile, {
+        title: "🎱 彩球監測測試通知",
+        body: "手機跳通知已開啟。18+ 統計娛樂，無正期望規律。",
+        url: "/?tab=notify", tag: "keno-test",
+      }).catch(() => ({ sent: 0, failed: 0, subs: 0, removed: 0 }));
       res = { ok: true };
       profile.deliveries = [{ at: new Date().toISOString(), name: "測試通知",
         mode: "站內測試", length: 0, last: "", period: "",
-        results: { inapp: "recorded" } }, ...(profile.deliveries || [])].slice(0, 50);
+        results: { inapp: push.sent > 0 ? "sent" : "recorded" } },
+        ...(profile.deliveries || [])].slice(0, 50);
     } else {
       try {
         res = await SENDERS[name](env, cfg,
@@ -732,8 +858,8 @@ async function handlePersonal(request, env, url) {
                    at: new Date().toISOString(), test: true };
     profile.channels[name] = cfg;
     await env.KV.put(key, JSON.stringify(profile));
-    return Response.json({ ok: res.ok, channel: name, error: res.ok ? null : cfg.status.error },
-      { status: res.ok ? 200 : 502 });
+    return Response.json({ ok: res.ok, channel: name, push,
+      error: res.ok ? null : cfg.status.error }, { status: res.ok ? 200 : 502 });
   }
   return Response.json({ ok: false, error: "not_found" }, { status: 404 });
 }
@@ -756,8 +882,42 @@ const GAMES_META = [
     sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
 ];
 
+
+const SW_JS = `
+self.addEventListener("install", e => { self.skipWaiting(); });
+self.addEventListener("activate", e => { e.waitUntil(self.clients.claim()); });
+self.addEventListener("push", e => {
+  let d = { title: "彩球監測通知", body: "", url: "/?tab=notify" };
+  try { d = { ...d, ...e.data.json() }; } catch {}
+  e.waitUntil(self.registration.showNotification(d.title, {
+    body: d.body, icon: "/icon-192.png", badge: "/icon-192.png",
+    tag: d.tag || "keno", data: { url: d.url || "/?tab=notify" },
+  }));
+});
+self.addEventListener("notificationclick", e => {
+  e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || "/?tab=notify";
+  e.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then(list => {
+    for (const c of list) if ("focus" in c) { c.navigate(url); return c.focus(); }
+    return clients.openWindow(url);
+  }));
+});
+`;
+const ICONS = {
+  "/icon-192.png": "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAIAAADdvvtQAAAFhUlEQVR42u3dPW4UQRCG4XWLhBSBc7BESIzFBRDn4BpEXINzIC6AnBNassgti5SUgHTnZ6equvurer/Q9vZ6up+pntmZnr169eb9iZCjaXQBARABEAEQARAhACIAIgAiACIEQARABEAEQIQAiACIAIgAiBAAEQARABEAEQARAiACIAIgUifP6IL/eXy4u+jvr29u6bTT6XRVc2nzpVwgBaAQNGBKDqgnmpqYcgKawU0RSdkAzUknMaM8gOank5JRBkBadJIx0gakSycNI1VAOegkYKQHKB8daUYNPWxgiQqUno5oKWroYZOTAyqoR2jDp57CytIRms4aeihFCQGhR6VDGp2FoVSA0KPVOY0OwlASQOhR7KhGp2BIHhB6dDut0REYEgaEHvUObOjBkCVJljZ///j87M8//fg7/H/78uHP2Z9//fkiQc8Pu5jqst8suZlB0pKbIEmjLriOAWTXs59Of0b76fgyGmKo1dFjeWG0HssLxx4M6T0fyIgg1JARgd1QfkDGvcRl+IMMuQy/sZH+RahV0xNkyLF4aBmSmcLch9yxQfepR2gu6wfIsmcETTouzQYNtqXZnkWIh2wSBUATlh+XxkPnGokiRAUi0wPioumQ9On22StQh8+OD79Fh3Ol+U/HWo79gIzqfI6ByMSAKD/pixAViMwKiPJToQhRgQiASD5AXmWzw02oh9+iw13xXm8RN4tRgQiACIBGzWLGxkNnMYmFYyGAOIGvczKvMYUFFSGXZoPqhMq6VZljIHdDjg26D7bQqmelg2jHIXfn6DjkWmvm/Zc2Rx8A2e8Q2tSztEZ4c9Pst+9E63Ff/qx3Gm8sHusvv765Xeni9d/ah1/xeR2SnwMdNrTywk0cO//yMALRp73oTWHHprPNwuO+pZ0f7zJqCtMGtClpT62y9OmejZ3qAVMAmq5Di3/deEPPbEMSGvcB4mIqAdDoyiH9xe8AIgDSP5YsW4SoQARABEAEQARAhACIAIgAaO64XxIquxCFCkQANLpmVF4HRwUiMwEqeHNM8RvKknxn6tvPT2d/fv/t5ebwR9/Sev/u9fn/+dfvBD2vfUvrkptLJUXcVL/kZqwk7om+mM5ORpf27Mpm7qfTnxELC4/rWX/h48PdTvrrf3lMj+WFnIV10rPn5es4NpEZESgaCvna77hZzKhn/8H1wOGPm8sizpGVKpCXHt+m3IuHVh1qBfW4N+g+5EKGWk09js0GDbaKoRBAlddJTZugQRGoQEHlx6Xx0DohUYS4mEoARPIB8ppxQ+cv41t0mGK83iLuqJQKRABEUgLiZD73CTwViEwPiCKUu/xQgcj0gChCicuPQAWKuHHH6y063IQ6/433Lcd+QEZ1O8dARAGQZW8IncWMjYdOMZbGu1V9KhARATRhEXJpNqgISZQfpQrkbsixQXdDQqueuwIy7hmOQ+7O0XHIjU11PuftXYFmMBQ0IboY0tIjeRBtHP7Qczrj8Cs+r2MAIPtechhBh8+1DyOw6xnygW3I0uY9cVn+7PV4l5BK2ffxLqM+7h8G6OS6hP7wA6YGSnKcsAZeLEryhLIZoGQ6stE4iOYia4JubJU3Hj0ZTuMxJN11jY5AjzwgDOl2V6NT0JMEEIYUu6jRQehJBQhDWt3S6Cz0JASEIZWuGHkxdWcqf53b/HtRoxPZ8OSAahpS2WSBKazadKa1tzQ6lw0sVIESlyLRfUMVUCZG0mVVG5A6owQzcgZAiozSHMzlAaTCKNl5QDZAMzNKeQqZE9BUknJ/9JAc0ChMdT46LwQoGlPNa3ZFAdlJcbcJgIhDeMgmARABEAEQARAhACIAIgAiACIEQARABEAEQIQAiACIAIgAiBAAEQARABEAEQARAiACIAIgUij/APvMWpgliLGpAAAAAElFTkSuQmCC",
+  "/icon-512.png": "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAANyklEQVR42u3dPW4USxeA4R7LCSlinDOWHBKPxQYQ62AbRGyDdSA2gJwTWrLILYuUlIAEkBHt6ema8/M88dUn99yq81b12N/dbHf7CYB+znwEAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAEzTdO4joJ77u5uj/29eXF77YClms93tfQqY8tqAAIBZrwoIABj3koAAgKEvBggAmPh6gACAoS8GCACY+0qAAIC5rwQIAOY+SoAAYO6jBAgA5j5KgABg7qMECABGPzKAAGDuowQIAEY/MoAAYPQjAwgARj8ygABg7qMECABGPzKAAGD0IwP835mPwPTHAsANADsfVwEEAKMfGUAAMPqRAQQAox8ZoA5fApv+YNm4AWAPg6uAAGD0gwyU5xWQ6Q8WlRsAdim4CrgBYPqDZeYGgD0JrgJuAJj+YOEJADYhWH7ZeQVk78FSXge5AWD6Y0EiANhsWJaE5xWQPQbH5HWQGwCmPxYqAoBNheVKSF4B2UuwFq+D3AAw/bGAEQBsHixjBADbBosZAcCGwZJGALBVsLAZxW8B2SEwlF8NcgPA9MdSRwCwJbDgEQCbASx7BMA2AIsfAbABwBZAACx9sBEQAIsebAcEwHIHmwIBsNDB1kAALHGwQRAAixtsEwTAsgabBQGwoMGWEQAsZbBxBAAAAcApBmwfAcDyBZtIALBwwVYSACxZsKEEAIsVbCsBsEx9CGBzCQAAAuCEAthiAmBpAjZaBJvtbu9TsCgf9enNs5n/5NvPP6yBwd6//j7zn/zw5Xm9x7+4vLYGBEAATjb0xSDy0C8fAwEQANM/ytAXg8hDv2oMNEAATP+go18GIo/+MhnQAAEw/eOOfhmIPPprZEADBEAAQo9+GYg8+rNnQAAEwPRPMPplIPLoT50BDTiYvwMw/bv/MKZ/5B+m6kXcDcD0N21dBUJP21xXAfcANwCSnbWbXwWCn7XTXQUQAMf/ZOO1bQNSjNdEDfAiSAAsspSDtWEDEg1WDSjMdwAFV1jeedrhK4G871VSfCXgmwA3ANM/q/JXgdRv1VP88C4BAmBhga2KADRT4ARd+BJQ4Jdq/F6QADhTGJ0epO/o9CJIADA0PU7fg7N7gAA4/huXHqrvuIz/UC4BAmAZgc2LANRV+FvTAo9W+G2JF0EC4ARhRHrAviPSiyABAEAAHP+djj1mm+O/S4AAACAAjv/OxR622fHfJUAAABAAx38nYo/c8vcjXQIEwPQHbG0BwFm464O3/fMofxcmAM4IgA0uAAAIgNMBYJsLAEu1/QIgxeM3fw/uawABAEAAXAwBm10AABAAJ4LDNf8CIPiH4A14og/BJUAAAATA8R+w8QUAAAFwCgBsfwEAQAAAEAAXQMAQEAAABED5AaNAAAAQAAAEwKUPMBAEAAABYIa3n3/4EMJ+CB++PPdvx4cgAK57gLEgAAAIAAAC4KJ3uOZfAwR//OZvwLM/fsO3QG4AAG4AAAhAVX7/BzAi3AASa/s1QIoHb/s1gL8AEAAABMDlziWg6yM3PAtXeuRWb4HcAADcAHAi9rBOxB5WAOrx+z+AceEG4FzsMZ2LPSYCACAAOB17QKdjDygABdV+o1e4AQUerfCIrD39m3wN4AYA4AaAk7KHclJ2/BcAjEuPY1ya/gKAoelBDE3TXwByavUnYAVGZ+HvtAuMzlbTv8PocAMAcAPAJcAP7wTt+N/JZrvbu8eV9OnNM6M/rPevvxv98V1cXguA6a8BRab/nP08bM1kaUDzg3/tBgiABhSf/ks28NrrJ34DvPYRAAHQgHzT/7j7dr2FFLkBpr8ACIAMtB79PTNg9DcJgN8C6iLUt6wr/TAXl9erbtf1/vdDDVzTvw83AFeBIqO/xtI67VXA6O92A6gcANM/VAYyvvM51QIbnwGjv2cDBEAGjP7WGTD6BUAAZCDZ6A+1LVddaetlwOgXAAHgyDEY821ztD05ZrEtj4GhLwACwJFjMPhXjGJuyMHrbX4MDH0BEADsRksOAfiDvwPAVjQpaKpsAJzFTH8/JIaJGwCmvx8VBAAAAcDx3w+MAIBh6sdGAAAQAHCOdglAAAAQAHCCdglAACLzV2CAkeIGgLOzBwEBAEAAABAAIir22sRbIAQAAAEAQAAAEACYpqJvzH0NgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAJAIiX/+6v+O9UIAAACAIAAACAAME3l3pj7AgABAEAAABAAeFSZ1ybe/yAAQ/nvrwJGihsAzs4eAQQAAAHACdoPDwIAIADgHO34jwCAYWr6IwAACAA4Uzv+IwDx+VswDfBDYpi4AaABfjx4xLmPgH+5evcw85+8/fhi5JCNeSIbPP1vX72c++/x6zeLmUdttru90yIHDP3TxiBaA8YstvlDXwwKLzYBEIBYQ/8kMYizLVddacuHvhgIgAAwdPSPyUCEnbneMltv9MuAAAiA0T9UvQxkH/0yIACVA6ABQUb/gAyM36IrLa3xo18G2k5/ATD6ZcDol4G+AfB3AKZ/nR/m/u5m1eSv978fZ/pH+2FwA3ADqDP6x1wFjn5wq/S631XADUAATP/6DVi+gddeP/HP2hogAAJg+uduwJM287A1k+VNS/MGCIAGmP51GhDleVO9Z2/bgPL/n5L+v4CM/kA/c4cMZPyK9dfP7HVQPX4LyPT3w5v+9X94BACATgFo9V+GKXCCLnwJKHCCbnUJ6DA63ABMfw9idGqAGwCGpscxNDVAADAuPZRxqQECAIAApFX7y5zC35oWeLTCJ+Xal4AmvzziBmBEekAj0gO6AQAgADgde0ynY48pAEW0+nMwwLgQAOdiD+tc7GERAADaBqDSta7V8T/dIzc8EVd65Favi90AANwAcBb24M7CHlwAqvK7QIAR4QYA4AYAgAC44sXX9guAFI/f/D149sdv+IrYDQDADQAAAajN7wIBxoIbQDLNvwAI/iH4RXgfggAAIACue4CBIAAACAAAAuDSBxgFAgCAACg/YAgIAAACAIAAuAACtr8AACAATgGAjS8AAAhArbPA7ccX/mWF/RCuvn7zbyfLh+D4LwAAAoATAdjsAgCAABBR868Bgj9+868BfAsiAC6GgG0uAAAIgNMBYIMLAEu1/RogxYO3fQ/uCwABcEYAbG0BsFBcAro+csOzcPxHNv0FAAABcAlw/HcJcPwXAB8BgADgEuAxXQIc/wUAAAFwCXA69oAuAY7/AoAR6dE0oEveBAAnCLB5BcAyclL2UE7KeR7K9BeARoo1oNjjFGuAlz8C4BJgaHqQjkMzxYM4/guAe4BHMDo9AgLgTAG2KgJQfmGlPkGX/7OG1CdoL3/qOfcR1PNrjF69ezD6w47R21cvjX7cAFwCjNSO/3mDRCM10Y/q+C8AFlmywdr2v3CZYrCa/gJAYsHHa9vpn2K8evNT3ma72/sUDnB/d5Ns1gT7SqD56P/70wj2lUC60e/47wZgwaUZuKZ/5IFr+rsBUPMecPKrgNEf+SqQ8Z2P6b+EXwPtN2JO9EuiRv/8ETw+A173uwHQ5RIw+DZg9Ee+DaQe/Y7/AqABcTNg9EfOQPZTv+kvABoQLgaGfuQYlHnVY/ofhe8A+Of4nh8DQ39Qnn8b3/Nj4P0+bgAuAVCE4/+x+DsAixJsNAHA0gRbTAAAEACcUMDmEgAsU7CtBACLFWwoAcCSBVtJALBwwSYSACxfsH0EAAABcIoBbBwBsJQBW0YALGjAZhEAyxpsEwTA4gYbBAGwxMHWQAAsdLApEADLHWwHBMCiBxsBAbD0wRZAAGwAsPgRANsALHsEwGYACx4BsCXAUu9ss93tfQqh3N/d+BAw+nEDsEnAwkYAbBWwpBEAGwYsZgTAtgHLGAGwecAC5in8FlAOfjUIox83ANsJLFcEwKYCC5UFvALKx+sgjH7cAGwzsCwRAJsNLEieyCug3LwOwujHDcD2A8sPAbAJwcJjBq+A6vA6CKMfNwDbEiwz3ABcBcDoxw3ARgWLCjcAVwEw+hEAGQCjvyuvgGxjsGzcAHAVAKNfAJABjH4EABnA6EcAkAGMfgrxJbDNjwWAGwCuAhj9CAAygNGPAKAEmPsIADKA0Y8AIAMY/QgAMoDRjwCgBJj7CAAygNGPAKAEmPsIAEqAuY8AoASY+wgASoC5jwCgBJj7CABKYO6DACAGhj4IAHpg4oMAIAaGPggAkmDcgwCgCmY9CADaYMqDAADwtzMfAYAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAAACAIAAACAAAAgAAAIAgAAAIAAACAAAAgCAAAAgAAAIAADTNP0EC4z1Po0E3wMAAAAASUVORK5CYII=",
+  "/apple-touch-icon.png": "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAACyr5FlAAAFF0lEQVR42u2dMW4UQRBF7ZYTUgTOwRIhMRYXQJyDaxBxDc6BuAByTmjJIrcQKSkpErvD9FRV96+u90Jrablr3v4qz04vl89fvrkAOEWjBIAcgByAHIAcgByAHIAcgByAHIAcAMgByAHIAcgByAHIAcgByAHIAcgBgByAHIAcEMBVzW0/Ptx1vf765rZglS4rnHjrVQFdFpcjQohqoqwmx0gnlrdkETnmOrGqJenlUNNiJUUSy6GsxRqKpJQjixbZFUkmR0Yt8iqSRo7sWmRUpGEG28maHItpkStCGmawwXxyLG+G/jYV20oRLfRbTMMMNp5DjrJmaG6/URr8UJcDMwRL0SgHfujKgRmyZWmUAD8U5cAM8RI1zMAPLTkwI0W5Eh9q+vLuycmfv//6e8rv8/Htr5M///TtadIKT/hsxfg+OOfELEvOOeFuyfgPX9qqZvS+ONqM3hcrNJehyWHZnuVKR0SI5UpbImRkfuR4TNCYAe4RYswA4z9fUI7DseFyaR39cLm0hxcZ2VxaBTMcl3J80+v7wZe3wFQ5FGLDZUH3WUE8PHSTI+gP0cPLBk2RysNpk40NmF5YZg6YJIfOtGFcPDT8ZScPkgNmyMG0kX3yIDlguBzExgLhQXIAcoCIHPSUNTqLaHKEPuF3YPHQ50BlHzKlrcBAOegpy3QW3eQI6iyHlw0Kf+WDC9Jtxd0P44LuF1L8SAszB4ySw73zOYaHy1KO73X32HAvvvO5laBp1P4J/rYZ/x4G2d6I/RP8oIbie6olhxwXMYea9pTy3I5mHWpCDjdFNgJjfx03NtWrSPQE6itHsoG0a27YCIyuIm68vutipztunyw59qRI73jhtTuFr2DQbSsp7o3GybHABkvf5zAWrtr/S90wAz+QA5ADkGNiO6jTWUgOQA5ADkAOQA5AjgE43vmu8wQ1yQHIAcgR3Q5KncqplRzGS1vtvJbn/7dyfXM7snyvPvw8+fP7z8+mlPL+9YvTv+f3H8N+h9LPkG44sd+SYxU8t7VzTkyxpPQzpPvN2Hjx48Ndl8Qbr99vRu+LFUiTHF1aOEaIixbDIqRiW7GYsWcQ6T3UZM+AID/KyWE3w3dQ9eoOEX5IzxzuD8J4meG1lOPc4D6CuBefO6SQUw7H2HBZ0P29Lv73S6tjhnHZoAup7Ie/HNVO/ogQUXZmDsgmR1BPObx4aPjLdpYQOegsC/QU2gogB0jJQWfJ3lNIDpgkB+GROjZIDpgnx2GvQ58DPbB46BN+hxePzmaSA+bJweSRt7C6yRHUWQ4vG9RZRh5cUJRDZ/IwLuh+IWWnDWYO0JBDITxclnIMD/HYGJocc/1wlMzFD30z0rQV46V1n12MfigPoX/jfG7lvxgPtvQ+pxN9qLr3OR2jFoPvC4xODuP2ui72gOP2XRc7lxkTksMlP7ZTZMmvYJhyL/HqIi2zJMg+SagPpNxTT1GuVm3DmJHjT1n8EC9Rq7x5zJCWAz+Uy9IoBGZIy4EfmqVoFAUzEsiBH2rbbxSIjZ9jzmcre6jzReOy74dGydhmPjkq+CG+Qd22snaLSeF9o5RsJ3dyLBMhuSxPJkdeRTKGX0o5cimStycmlkNfkeyjUno5NBVZY4JeRA4RSxb7q2o1OaZYsurNumXliBalwt39EnLYdan5WXFROWAPfHkLIAcgByAHIAcgByAHIAcgByAHIAcAcgByAHIAcgByAHIAcgByAHIAcgAgByAHIAdE8AdtTS6AMzubBwAAAABJRU5ErkJggg==",
+};
 const PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#152238">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="彩球監測">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/icon-192.png">
 <title>彩球監測通知站</title>
 <meta name="description" content="16 種大小單雙 streak 即時監控、統計、回測策略模擬，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
 <style>
@@ -1842,8 +2002,20 @@ function simulatorHtml() {
 
 // ---- 通知設定（我的通知：個人碼身分、串自己管道） ----
 const codeKey = "keno-personal-code";
-let code = new URLSearchParams(location.search).get("code") || localStorage.getItem(codeKey) || "";
-if (code) localStorage.setItem(codeKey, code);
+const normCode = v => { const c = String(v || "").trim().toLowerCase();
+  return /^k[0-9a-f]{32}$/.test(c) ? c : ""; };
+const cookieCode = () => normCode((document.cookie.match(/(?:^|; )keno-personal-code=([^;]*)/) || [])[1]
+  ? decodeURIComponent(document.cookie.match(/(?:^|; )keno-personal-code=([^;]*)/)[1]) : "");
+function storeCode(c) { localStorage.setItem(codeKey, c);
+  document.cookie = codeKey + "=" + encodeURIComponent(c) +
+    "; Max-Age=31536000; Path=/; SameSite=Lax; Secure"; }
+function clearCode() { localStorage.removeItem(codeKey);
+  localStorage.removeItem("keno-link-copied");
+  document.cookie = codeKey + "=; Max-Age=0; Path=/; SameSite=Lax; Secure"; }
+const storedCode = normCode(localStorage.getItem(codeKey)) || cookieCode();
+const urlCode = normCode(new URLSearchParams(location.search).get("code"));
+// 網址碼未驗證前不覆寫本機好碼；驗證成功才存（見 init）
+let code = urlCode || storedCode;
 let draft = null;         // 編輯中的個人設定草稿
 let draftChannels = null; // 管道開關草稿
 let creds = {};           // 待送憑證輸入（不回填明文）
@@ -1863,21 +2035,30 @@ function resetDraft() {
   creds = {}; clears = {}; confirmDelete = false;
 }
 async function loadMe() {
-  if (!code) { profile = null; resetDraft(); return; }
-  const { status, body } = await api("/api/me");
-  if (status === 200) { profile = body.profile; startMsg = ""; }
-  else { profile = null; code = ""; localStorage.removeItem(codeKey);
-    startMsg = "個人碼無效或設定已刪除，請重新建立，或貼上正確的個人碼找回。"; }
-  resetDraft();
+  if (!code) { profile = null; resetDraft(); return false; }
+  // KV 最終一致/暫時錯誤會短暫 404：重試，且永遠不因讀不到就清掉本機個人碼
+  let status = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await api("/api/me"); status = r.status;
+      if (status === 200) { profile = r.body.profile; startMsg = ""; resetDraft(); return true; }
+    } catch { status = 0; }
+    if (attempt < 2) await new Promise(res => setTimeout(res, 600 * (attempt + 1)));
+  }
+  profile = null;
+  startMsg = (status === 404 || status === 401)
+    ? "個人碼無效或設定已刪除，請重新建立，或貼上正確的個人碼找回。（輸入的碼已保留，可重整再試；有個人連結請用連結開啟）"
+    : "暫時讀不到設定，個人碼已保留，請重整再試。";
+  resetDraft(); return false;
 }
 const CH_LABEL = { inapp: "站內紀錄", discord: "Discord", line: "LINE",
                    telegram: "Telegram", whatsapp: "WhatsApp" };
 const CH_HELP = {
-  inapp: "只記在這個頁面下方「我的通知紀錄」，不會推到 Muse 聊天、也不會推手機；開著這個頁面才即時更新，關掉頁面回來再看紀錄。免填任何憑證。想即時收到請串 Discord／LINE／Telegram／WhatsApp。",
-  discord: "在你自己的 Discord 伺服器 → 伺服器設定 → 整合 → Webhook → 新增 Webhook → 選要接收的頻道 → 複製 Webhook 網址貼到這裡。已串接時留空不變更。",
-  line: "用你自己的 LINE 官方帳號（OA）：先加 OA 為好友並傳一則訊息，從 OA 的 Messaging API 擷取你的 userId，再把 userId 與 channel access token 貼到這裡。注意：LINE push 會耗免費額度（約 200 則/月），連續通知可能很快用完，門檻請斟酌。已串接時留空不變更。",
-  telegram: "先在 Telegram 用 BotFather 建自己的 bot 取得 bot token，再對你的 bot 傳 /start，取得你的 chat id 後兩個一起貼到這裡。已串接時留空不變更。",
-  whatsapp: "用 CallMeBot 免費個人 API：依 CallMeBot 啟用步驟用你的 WhatsApp 傳啟用訊息、取得本人 apikey，再把含國碼的號碼與 apikey 貼到這裡。CallMeBot 是第三方免費服務，穩定性不保證。已串接時留空不變更。",
+  inapp: "在哪收到：紀錄在這頁下方「我的通知紀錄」看；開啟下方「手機跳通知」並加入主畫面後，鎖屏也會像 App 一樣跳通知。不會傳到 Muse 聊天。免填憑證。",
+  discord: "在哪收到：手機 Discord 跳通知。要串你自己的：在你的 Discord 伺服器 → 伺服器設定 → 整合 → Webhook → 新增 Webhook → 選接收頻道 → 複製 Webhook 網址貼到這裡，儲存後按「送一則測試」確認。已串接時留空不變更。",
+  line: "在哪收到：手機 LINE 跳通知。要串你自己的 LINE 官方帳號（OA）：先加 OA 為好友並傳一則訊息，從 OA 的 Messaging API 取得你的 userId，再把 userId 與 channel access token 貼到這裡，儲存後按「送一則測試」確認。注意 LINE push 耗免費額度（約 200 則/月）。已串接時留空不變更。",
+  telegram: "在哪收到：手機 Telegram 跳通知。要串你自己的：先用 BotFather 建自己的 bot 取得 bot token，再對你的 bot 傳 /start 取得 chat id，兩個一起貼到這裡，儲存後按「送一則測試」確認。已串接時留空不變更。",
+  whatsapp: "在哪收到：手機 WhatsApp 跳通知。要串你自己的：依 CallMeBot 啟用步驟用你的 WhatsApp 傳啟用訊息、取得本人 apikey，再把含國碼號碼與 apikey 貼到這裡，儲存後按「送一則測試」確認。CallMeBot 是第三方免費服務，穩定性不保證。已串接時留空不變更。",
 };
 const CH_FIELDS = {
   discord: [["webhook", "我的 Discord Webhook 網址", "https://discord.com/api/webhooks/…", true]],
@@ -1888,6 +2069,87 @@ const CH_FIELDS = {
   whatsapp: [["phone", "我的 WhatsApp 號碼（含國碼）", "例：8869xxxxxxxx", false],
              ["apikey", "我的 CallMeBot apikey", "CallMeBot 回覆的 apikey", true]],
 };
+let pushState = { supported: "serviceWorker" in navigator && "PushManager" in window &&
+    "Notification" in window,
+  permission: ("Notification" in window) ? Notification.permission : "unsupported",
+  subscribed: false, busy: false };
+let installPrompt = null;
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); installPrompt = e; });
+const isStandalone = () => matchMedia("(display-mode: standalone)").matches ||
+  navigator.standalone === true;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
+const isInApp = () => /Line[/]|FBAN|FBAV|Instagram|Telegram|MicroMessenger/i.test(navigator.userAgent);
+async function refreshPushState() {
+  if (!pushState.supported) return;
+  pushState.permission = Notification.permission;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration("/");
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    pushState.subscribed = !!sub;
+  } catch {}
+}
+function pwaGuideHtml() {
+  if (isStandalone())
+    return '<p class="small" style="margin-top:8px;color:var(--good);font-weight:700">已加入主畫面（App 模式開啟中）。</p>';
+  let steps;
+  if (isInApp())
+    steps = "你現在在 App 內建瀏覽器，不能加入主畫面。請複製網址，改用 Safari（iPhone）或 Chrome（Android）打開，再照下面步驟加入。";
+  else if (isIOS())
+    steps = "iPhone 加入主畫面：用 Safari 開這頁 → 按下方「分享」→「加入主畫面」→ 加入。之後從主畫面圖示打開，再回來開「手機跳通知」；iPhone 只有加入主畫面後才能跳通知。";
+  else
+    steps = "加入主畫面：按瀏覽器選單（⋮）→「安裝應用程式」或「加入主畫面」。之後從主畫面圖示打開，像 App 一樣用。";
+  return '<div style="margin-top:8px"><p class="small">' + esc(steps) + "</p>" +
+    (installPrompt ? '<button type="button" class="btn alt" data-act="install" style="margin-top:6px">加入主畫面</button>' : "") +
+    "</div>";
+}
+function pushControlHtml() {
+  if (!pushState.supported)
+    return '<p class="small" style="margin-top:8px;color:var(--alert)">這台裝置/瀏覽器不支援手機跳通知（Web Push）。iPhone 請先用 Safari 加入主畫面，再從主畫面圖示打開這頁開啟。</p>';
+  const label = pushState.subscribed ? "手機跳通知：已開啟（這台裝置）"
+    : pushState.permission === "denied" ? "手機跳通知：被瀏覽器擋下，請到瀏覽器/系統設定允許通知後再開"
+    : "手機跳通知：尚未開啟";
+  return '<div style="margin-top:8px"><p class="small" style="font-weight:700">' + esc(label) + "</p>" +
+    '<button type="button" class="btn ' + (pushState.subscribed ? "alt" : "") +
+    '" data-act="' + (pushState.subscribed ? "push-off" : "push-on") + '"' +
+    (pushState.busy ? " disabled" : "") + ' style="margin-top:6px">' +
+    (pushState.busy ? "處理中…" : pushState.subscribed ? "關閉這台的手機跳通知" : "開啟手機跳通知（鎖屏也跳）") +
+    "</button></div>";
+}
+async function enablePush() {
+  pushState.busy = true; renderNotify();
+  try {
+    const perm = await Notification.requestPermission();
+    pushState.permission = perm;
+    if (perm !== "granted") { notifyErr = "通知權限未允許，手機不會跳通知。請允許後再按一次。"; return; }
+    const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    await navigator.serviceWorker.ready;
+    const { body } = await api("/api/push/vapid-public");
+    if (!body.publicKey) { notifyErr = "伺服器推播金鑰尚未設定，請稍後再試。"; return; }
+    const key = Uint8Array.from(atob(body.publicKey.replace(/-/g, "+").replace(/_/g, "/") +
+      "=".repeat((4 - body.publicKey.length % 4) % 4)), c => c.charCodeAt(0));
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe(
+      { userVisibleOnly: true, applicationServerKey: key });
+    const { status, body: res } = await api("/api/me/push",
+      { method: "POST", body: JSON.stringify({ subscription: sub.toJSON() }) });
+    if (status !== 200) { notifyErr = "訂閱存入失敗：" + (res.error || status); return; }
+    pushState.subscribed = true; notifyErr = "";
+    notifyMsg = "手機跳通知已開啟。按「送一則測試」確認手機有跳出來。";
+  } catch (e) { notifyErr = "開啟手機跳通知失敗：" + e.message; }
+  finally { pushState.busy = false; renderNotify(); }
+}
+async function disablePush() {
+  pushState.busy = true; renderNotify();
+  try {
+    const reg = await navigator.serviceWorker.getRegistration("/");
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (sub) { await api("/api/me/push", { method: "DELETE",
+      body: JSON.stringify({ endpoint: sub.endpoint }) }); await sub.unsubscribe(); }
+    pushState.subscribed = false;
+    notifyMsg = "這台裝置的手機跳通知已關閉，站內紀錄仍會保留。";
+  } catch (e) { notifyErr = "關閉失敗：" + e.message; }
+  finally { pushState.busy = false; renderNotify(); }
+}
 function channelCard(name) {
   const c = profile.channels[name] || {};
   const on = !!draftChannels[name];
@@ -1897,12 +2159,13 @@ function channelCard(name) {
     chip(CH_LABEL[name], on ? "開啟" : "關閉", on, "channel", name) +
     '<span style="font-size:12px;font-weight:700;color:' +
     (configured ? "var(--good)" : "var(--dim)") + '">' +
-    (name === "inapp" ? "免串接，只記在本頁紀錄（不推手機）"
-      : configured ? "已串接" + (hint ? "（" + esc(hint) + "）" : "") : "待串接") + "</span>" +
+    (name === "inapp" ? "免串接・只在這頁看，手機不跳"
+      : configured ? "已串接・手機會跳通知" + (hint ? "（" + esc(hint) + "）" : "") : "待串接・串好手機才會跳") + "</span>" +
     '<button type="button" class="btn alt ml-auto" data-test="' + name +
-    '" aria-label="送測試通知到我的 ' + CH_LABEL[name] + '">送測試通知</button></div>';
+    '" aria-label="送測試通知到我的 ' + CH_LABEL[name] + '">送一則測試</button></div>';
   if (on) {
     h += '<p class="small" style="margin-top:8px">' + esc(CH_HELP[name]) + "</p>";
+    if (name === "inapp") h += pwaGuideHtml() + pushControlHtml();
     if (name === "telegram" && botUsername)
       h += '<p class="small">共用 bot：<a href="https://t.me/' + esc(botUsername) + '">@' +
         esc(botUsername) + "</a>，先對它傳 /start，再填你的 chat_id（bot token 可留空）。</p>";
@@ -1930,12 +2193,12 @@ function channelCard(name) {
 function renderNotify() {
   const el = $("view-notify");
   if (!profile) {
-    el.innerHTML = card("我的通知", "每個人各自一份，所有管道都能串接",
-      '<p class="small" style="margin-top:4px">不用帳號：建立後會給你一組個人碼，設定存在伺服器，換手機用個人連結就能找回。個人碼等同鑰匙，不要傳給別人。五種管道任選開啟、串接自己的接收端：站內紀錄免串接（只記本頁、不推手機）；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人。</p>' +
-      '<button type="button" class="btn" data-act="create" style="margin-top:12px">建立我的通知</button>' +
-      '<div style="margin-top:16px"><label class="f" for="input-code">已有個人碼？貼上找回</label>' +
+    el.innerHTML = card("我的通知", "每個人各自一份，互不影響",
+      '<p class="small" style="margin-top:4px">不用註冊帳號。按建立會給你一組個人碼，碼就是鑰匙：你的設定存在伺服器，換手機或清除瀏覽資料時，用個人連結找回。建立後請複製個人連結存到備忘錄備份，不要傳給別人。通知在哪收到：站內紀錄只在這頁看、手機不跳；Discord／LINE／Telegram／WhatsApp 串你自己的，手機跳通知。</p>' +
+      '<button type="button" class="btn" data-act="create" style="margin-top:12px">建立我的通知（不用帳號）</button>' +
+      '<div style="margin-top:16px"><label class="f" for="input-code">已有個人碼？貼上找回設定</label>' +
       '<div class="flex" style="margin-top:4px"><input id="input-code" type="text" placeholder="k 開頭的個人碼" autocomplete="off" style="flex:1;min-width:200px">' +
-      '<button type="button" class="btn alt" data-act="restore">找回設定</button></div></div>' +
+      '<button type="button" class="btn alt" data-act="restore">找回我的設定</button></div></div>' +
       (startMsg ? '<p class="msg err">' + esc(startMsg) + "</p>" : ""));
     return;
   }
@@ -1952,8 +2215,10 @@ function renderNotify() {
     return '<div class="flex" style="align-items:center"><span style="width:112px;flex:none;font-size:14px;font-weight:700">' +
       esc(g.name) + "</span>" + chips + "</div>";
   }).join("");
-  let h = card("我的通知", "每個人各自一份，所有管道都能串接",
-    '<p class="small" style="margin-top:4px">這是你自己的通知訂閱，跟其他人的設定互不影響，也不能改別人的管道。五種管道任選開啟、串接自己的接收端：站內紀錄免串接（只記本頁、不推手機）；Discord、LINE、Telegram、WhatsApp 填自己的憑證即時推播。憑證只存在伺服器、畫面遮罩、不會顯示給任何人，不要把憑證貼到聊天或公開處。</p>' +
+  let h = card("我的通知", "每個人各自一份，互不影響",
+    (localStorage.getItem("keno-link-copied") ? ""
+      : '<p style="margin:0 0 8px;padding:10px 12px;border-radius:12px;background:var(--alert-bg);color:var(--alert);font-size:14px;font-weight:700">還沒備份個人連結：換手機或清除瀏覽資料會找不回設定，請按下方「複製我的個人連結」存到備忘錄。</p>') +
+    '<p class="small" style="margin-top:4px">這是你的個人通知，別人看不到也改不了。個人碼就是鑰匙，個人連結請存備忘錄備份、不要傳給別人。通知在哪收到：站內紀錄只在這頁下方看、手機不跳；Discord／LINE／Telegram／WhatsApp 串你自己的，手機跳通知。憑證只存在伺服器、畫面遮罩，不要把憑證貼到聊天或公開處。</p>' +
     '<div style="margin-top:12px;display:grid;gap:16px">' +
     '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
     '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知門檻（連續幾期）</p>' +
@@ -1992,7 +2257,7 @@ function renderNotify() {
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有選任何種別：你不會收到任何通知。</p>' : "") +
     "</div>" +
     '<div style="border-top:1px solid var(--border);padding-top:12px;display:grid;gap:10px">' +
-    '<p style="margin:0;font-size:14px;font-weight:700">接收管道（每種都能串接自己的）</p>' +
+    '<p style="margin:0;font-size:14px;font-weight:700">接收管道（選在哪收到，改完按下方儲存）</p>' +
     ["inapp", "discord", "line", "telegram", "whatsapp"].map(channelCard).join("") +
     (Object.values(draftChannels).every(v => !v)
       ? '<p style="font-size:14px;color:var(--alert)">沒有開啟任何接收管道：達門檻也不會送到任何地方（紀錄仍會保留供查詢）。</p>' : "") +
@@ -2025,13 +2290,13 @@ function renderNotify() {
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有任何種別會顯示在即時監控（含下方監測卡）。</p>' : ""));
   // 儲存列＋紀錄
   h += '<div class="stickybar">' +
-    '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知</button>' +
-    '<button type="button" class="btn alt" data-act="link">複製我的個人連結</button>' +
+    '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知（改完要按）</button>' +
+    '<button type="button" class="btn alt" data-act="link">複製我的個人連結（備份）</button>' +
     (confirmDelete
       ? '<span style="font-size:14px;font-weight:700;color:var(--alert)">確定取消訂閱？各管道已存憑證與紀錄會一併刪除。</span>' +
         '<button type="button" class="btn danger" data-act="delete-confirm">確定取消訂閱</button>' +
         '<button type="button" class="btn alt" data-act="delete-cancel">先不要</button>'
-      : '<button type="button" class="btn alt" data-act="delete">取消訂閱</button>') +
+      : '<button type="button" class="btn alt" data-act="delete">取消訂閱（刪除我的設定）</button>') +
     (notifyMsg ? '<span class="msg ok" role="status" style="margin:0">' + esc(notifyMsg) + "</span>" : "") +
     (notifyErr ? '<span class="msg err" role="alert" style="margin:0">' + esc(notifyErr) + "</span>" : "") +
     "</div>";
@@ -2225,12 +2490,19 @@ document.addEventListener("click", async e => {
   if (ds.stratvariant) { stratSel.variant = ds.stratvariant; return renderAnalysis(); }
   if (ds.stratpayout) { stratSel.payout = ds.stratpayout; return renderAnalysis(); }
   // 通知設定
+  if (ds.act === "install") {
+    if (installPrompt) { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; }
+    return renderNotify();
+  }
+  if (ds.act === "push-on") return enablePush();
+  if (ds.act === "push-off") return disablePush();
   if (ds.act === "create") {
     const { status, body } = await api("/api/me/create", { method: "POST", body: "{}" });
     if (status === 200) {
-      code = body.code; localStorage.setItem(codeKey, code);
+      code = body.code; storeCode(code);
+      localStorage.removeItem("keno-link-copied");
       profile = body.profile; resetDraft();
-      notifyMsg = "建立完成，預設連 7 期。請按「複製我的個人連結」存好，換手機靠它找回。";
+      notifyMsg = "建立完成，預設連 7 期。現在就按「複製我的個人連結」存到備忘錄，換手機或清除瀏覽資料靠它找回，遺失無法復原。";
       notifyErr = ""; renderNotify(); renderLive();
     } else { startMsg = "建立失敗：" + (body.error === "too_many_profiles_today"
         ? "今天建立次數已達上限（同網路每天 5 次），明天再試，或貼上原個人碼找回。"
@@ -2238,9 +2510,16 @@ document.addEventListener("click", async e => {
     return;
   }
   if (ds.act === "restore") {
-    code = $("input-code").value.trim().toLowerCase();
-    localStorage.setItem(codeKey, code);
-    await loadMe(); renderNotify(); renderLive(); return;
+    const cand = normCode($("input-code").value);
+    if (!cand) { startMsg = "個人碼格式不對（k 開頭加 32 位英數），請檢查後再貼一次。";
+      renderNotify(); return; }
+    const prevCode = code, prevProfile = profile;
+    code = cand;
+    if (await loadMe()) { storeCode(code); }
+    else if (prevProfile) { code = prevCode; profile = prevProfile; resetDraft();
+      notifyErr = "貼上的個人碼無效，已保留你原本的設定。"; }
+    else storeCode(code); // 可能是 KV 延遲，保留碼讓重整再試
+    renderNotify(); renderLive(); return;
   }
   if (!draft) return;
   if (ds.toggle) { draft[ds.toggle] = !draft[ds.toggle]; return renderNotify(); }
@@ -2286,7 +2565,9 @@ document.addEventListener("click", async e => {
       { method: "POST", body: JSON.stringify({ channel: name }) });
     if (body.ok) {
       notifyMsg = name === "inapp"
-        ? "站內紀錄測試已寫入下方「我的通知紀錄」，已捲到紀錄給你確認（不會推 Muse 聊天／手機）。"
+        ? (body.push?.sent > 0
+          ? "測試已送到手機通知（請看手機有沒有跳出來），紀錄也已寫入下方並捲到紀錄給你確認。"
+          : "站內紀錄測試已寫入下方「我的通知紀錄」，已捲到紀錄給你確認。手機沒跳是因為還沒開啟「手機跳通知」（加入主畫面後開啟）。")
         : CH_LABEL[name] + " 測試已送出，請確認收到。";
       notifyErr = ""; flashRecord = name === "inapp";
     }
@@ -2303,6 +2584,7 @@ document.addEventListener("click", async e => {
   if (ds.act === "link") {
     const link = location.origin + location.pathname + "?code=" + code + "&tab=notify";
     try { await navigator.clipboard.writeText(link);
+      localStorage.setItem("keno-link-copied", "1");
       notifyMsg = "個人連結已複製，存到自己的備忘錄，不要傳給別人。"; notifyErr = ""; }
     catch { notifyMsg = "你的個人連結：" + link; notifyErr = ""; }
     return renderNotify();
@@ -2311,7 +2593,7 @@ document.addEventListener("click", async e => {
   if (ds.act === "delete-cancel") { confirmDelete = false; return renderNotify(); }
   if (ds.act === "delete-confirm") {
     await api("/api/me", { method: "DELETE" });
-    code = ""; localStorage.removeItem(codeKey);
+    code = ""; clearCode();
     profile = null; resetDraft(); notifyMsg = ""; notifyErr = "";
     renderNotify(); renderLive(); return;
   }
@@ -2353,7 +2635,13 @@ document.addEventListener("submit", e => {
   renderAnalysis();
 });
 (async () => {
-  await loadMe();
+  if (!(await loadMe()) && urlCode && storedCode && urlCode !== storedCode) {
+    code = storedCode;
+    if (await loadMe())
+      startMsg = "連結裡的個人碼無效，已改用這台裝置原本的設定。";
+  }
+  if (profile && code) storeCode(code);
+  await refreshPushState();
   renderNotify();
   await load(false);
   const qt = new URLSearchParams(location.search).get("tab");
@@ -2379,6 +2667,38 @@ export default {
     }
     if (url.pathname === "/api/health-check" && request.method === "GET")
       return handleHealthCheck(env);
+    if (url.pathname === "/manifest.webmanifest" && request.method === "GET")
+      return Response.json({ name: "彩球監測通知站", short_name: "彩球監測",
+        description: "16 種大小單雙 streak 監控與個人通知。18+ 統計娛樂，無正期望規律。",
+        lang: "zh-Hant", start_url: "/?tab=live", scope: "/", display: "standalone",
+        background_color: "#0d1420", theme_color: "#152238",
+        icons: [{ src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+                { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" }] },
+        { headers: { "Content-Type": "application/manifest+json" } });
+    if (url.pathname === "/sw.js" && request.method === "GET")
+      return new Response(SW_JS, { headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-cache", "Service-Worker-Allowed": "/" } });
+    if (ICONS[url.pathname] && request.method === "GET")
+      return new Response(Uint8Array.from(atob(ICONS[url.pathname]), c => c.charCodeAt(0)),
+        { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800" } });
+    if (url.pathname === "/api/push/vapid-public" && request.method === "GET") {
+      const vapid = await env.KV.get(VAPID_KV_KEY, "json");
+      return Response.json({ ok: !!vapid?.publicKey, publicKey: vapid?.publicKey || null });
+    }
+    if (url.pathname === "/api/collector/vapid" && request.method === "POST") {
+      if (!(await collectorAuthorized(request, env)))
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = await request.json().catch(() => null);
+      try {
+        if (b64urlDecode(body?.publicKey || "").length !== 65) throw new Error("bad_public");
+        await crypto.subtle.importKey("jwk", body.privateJwk,
+          { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+      } catch { return Response.json({ ok: false, error: "bad_vapid" }, { status: 400 }); }
+      await env.KV.put(VAPID_KV_KEY, JSON.stringify(
+        { publicKey: body.publicKey, privateJwk: body.privateJwk }));
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/api/collector/claim" && request.method === "POST") return handleCollectorClaim(request, env);
     if (url.pathname === "/api/collector/state" && request.method === "POST") return handleCollector(request, env);
     if (url.pathname === "/tg/webhook" && request.method === "POST") return handleTelegram(request, env);

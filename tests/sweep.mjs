@@ -243,6 +243,19 @@ for (const width of WIDTHS) {
   await clickText(page, "建立我的通知"); await page.waitForTimeout(300);
   ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
      `[${width}] 建立個人通知`);
+  const pwa = await page.evaluate(async () => {
+    const m = await fetch("/manifest.webmanifest").then(r => r.json()).catch(() => null);
+    const sw = await fetch("/sw.js").then(r => r.text()).catch(() => "");
+    const icon = await fetch("/icon-192.png").then(r => r.status).catch(() => 0);
+    return { display: m?.display, icons: m?.icons?.length || 0,
+      swPush: sw.includes("showNotification"), icon,
+      manifestLink: !!document.querySelector('link[rel="manifest"]') };
+  });
+  ok(pwa.display === "standalone" && pwa.icons >= 2 && pwa.swPush && pwa.icon === 200 &&
+     pwa.manifestLink, `[${width}] PWA manifest/SW/icon`, JSON.stringify(pwa));
+  const notifyInit = await page.locator("#view-notify").innerText();
+  ok(notifyInit.includes("加入主畫面") && notifyInit.includes("手機跳通知"),
+     `[${width}] 加入主畫面引導＋手機跳通知開關`);
   await clickText(page, "連 3 期"); await clickText(page, "連 7 期");
   await clickText(page, "策略訊號"); await clickText(page, "倍投≤3手");
   await page.locator('button[data-channel="discord"]').click(); await page.waitForTimeout(150);
@@ -259,7 +272,7 @@ for (const width of WIDTHS) {
   await page.locator('button[data-test="inapp"]').click(); await page.waitForTimeout(900);
   const notifyText = await page.locator("#view-notify").innerText();
   ok(notifyText.includes("站內紀錄") && !notifyText.includes("站內／Muse 聊天") &&
-     notifyText.includes("不會推到 Muse 聊天"),
+     notifyText.includes("鎖屏也會像 App 一樣跳通知") && notifyText.includes("手機 Discord 跳通知"),
      `[${width}] 站內標籤不誤導（只記本頁）`);
   const recBox = await page.locator("#notify-records").boundingBox();
   const vpH = page.viewportSize().height;
@@ -270,6 +283,21 @@ for (const width of WIDTHS) {
   await clickText(page, "複製我的個人連結"); await page.waitForTimeout(200);
   const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "");
   ok(clip.includes("code=k"), `[${width}] 個人連結複製`);
+  // 建立後重整：設定還在（個人碼不無故失效）
+  await page.reload({ waitUntil: "networkidle" }); await page.waitForTimeout(400);
+  await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(300);
+  ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
+     `[${width}] 建立後重整設定還在`);
+  // 壞的個人連結（格式對但不存在）不得清掉本機好碼：自動改用原本設定
+  await page.goto(base + "/?code=k" + "0".repeat(32) + "&tab=notify",
+    { waitUntil: "networkidle" });
+  await page.waitForTimeout(2500);
+  ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
+     `[${width}] 壞連結不清除原本設定`);
+  await page.goto(base + "/?tab=notify", { waitUntil: "networkidle" });
+  await page.waitForTimeout(400);
+  ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
+     `[${width}] 壞連結後重開設定還在`);
   // 顯示/通知模式切換
   await page.locator('button[data-allmode="display"]').click(); await page.waitForTimeout(150);
   await page.locator('button[data-allmode="both"]').click(); await page.waitForTimeout(150);
@@ -282,7 +310,7 @@ for (const width of WIDTHS) {
      `[${width}] 刪除個人設定`);
   // 錯誤個人碼
   await page.fill("#input-code", "k" + "0".repeat(32));
-  await clickText(page, "找回設定"); await page.waitForTimeout(300);
+  await clickText(page, "找回我的設定"); await page.waitForTimeout(2600); // loadMe 重試 3 次
   ok((await page.locator("#view-notify").innerText()).includes("個人碼無效"),
      `[${width}] 錯誤個人碼提示`);
   // 健康檢查

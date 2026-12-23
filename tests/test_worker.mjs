@@ -1,7 +1,8 @@
 import assert from "node:assert";
 import worker, { normalizeSettings, evaluateSubscriber, parseCommand,
   normalizePersonal, evaluatePersonal, mergeChannels, publicProfile,
-  channelConfigured, decodeEpisodes, simulateEpisodes } from "../worker.js";
+  channelConfigured, decodeEpisodes, simulateEpisodes,
+  encryptPushPayload, b64urlEncode, b64urlDecode } from "../worker.js";
 import { gzipSync } from "node:zlib";
 
 // ---- 第一階段 TG 訂閱（行為不變）----
@@ -198,6 +199,10 @@ try {
   assert.ok(page.includes("站內紀錄") && page.includes("不會推到 Muse 聊天"),
     "站內管道須標明只記本頁、不推 Muse 聊天");
   assert.ok(!page.includes("站內／Muse 聊天"), "不得再標「站內／Muse 聊天」誤導");
+  assert.ok(page.includes("還沒備份個人連結") && page.includes("keno-link-copied"),
+    "未備份個人連結須主動提醒");
+  assert.ok(!page.includes("localStorage.removeItem(codeKey);\n    startMsg"),
+    "loadMe 不得因讀不到就清掉本機個人碼");
   assert.ok(page.includes("notify-records") && page.includes("scrollIntoView"),
     "站內測試後須捲到紀錄區讓使用者當下確認");
   assert.ok(!page.includes("sp6688"), "無投注站連結");
@@ -236,6 +241,79 @@ try {
   assert.equal(aAfter.profile.deliveries[0].mode, "站內測試");
   assert.equal(aAfter.profile.deliveries[0].results.inapp, "recorded");
   assert.equal(aAfter.profile.channels.inapp.enabled, true);
+  // ---- PWA manifest / SW / icon ----
+  const manifest = await (await worker.fetch(req("/manifest.webmanifest", "GET"), env)).json();
+  assert.equal(manifest.display, "standalone");
+  assert.ok(manifest.icons.length >= 2 && manifest.name.includes("彩球"));
+  const sw = await (await worker.fetch(req("/sw.js", "GET"), env)).text();
+  assert.ok(sw.includes("showNotification") && sw.includes("notificationclick"));
+  const icon = await worker.fetch(req("/icon-192.png", "GET"), env);
+  assert.equal(icon.status, 200);
+  assert.equal(icon.headers.get("Content-Type"), "image/png");
+  // ---- Web Push：VAPID 設定需 collector 認證、訂閱綁個人碼、測試發送 ----
+  const vapidKeys = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const vapidPub = b64urlEncode(await crypto.subtle.exportKey("raw", vapidKeys.publicKey));
+  const vapidPriv = await crypto.subtle.exportKey("jwk", vapidKeys.privateKey);
+  assert.equal((await worker.fetch(req("/api/collector/vapid", "POST", null,
+    { publicKey: vapidPub, privateJwk: vapidPriv }), env)).status, 401);
+  const setVapid = await worker.fetch(new Request("https://x/api/collector/vapid", {
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR,
+      "Content-Type": "application/json" },
+    body: JSON.stringify({ publicKey: vapidPub, privateJwk: vapidPriv }) }), env);
+  assert.equal(setVapid.status, 200);
+  const pubRes = await (await worker.fetch(req("/api/push/vapid-public", "GET"), env)).json();
+  assert.equal(pubRes.publicKey, vapidPub);
+  const recv = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const recvPub = b64urlEncode(await crypto.subtle.exportKey("raw", recv.publicKey));
+  const authSecret = crypto.getRandomValues(new Uint8Array(16));
+  const subscription = { endpoint: "https://push.example.com/sub/abc",
+    keys: { p256dh: recvPub, auth: b64urlEncode(authSecret) } };
+  // 加密往返：用接收端私鑰解回 payload
+  const encBody = await encryptPushPayload(subscription,
+    JSON.stringify({ title: "t", body: "hello" }));
+  {
+    const salt = encBody.slice(0, 16), idLen = encBody[20];
+    const senderPub = encBody.slice(21, 21 + idLen), cipher = encBody.slice(21 + idLen);
+    const senderKey = await crypto.subtle.importKey("raw", senderPub,
+      { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const shared = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: "ECDH", public: senderKey }, recv.privateKey, 256));
+    const hkdf = async (ikm, salt2, info, len) => {
+      const k = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+      return new Uint8Array(await crypto.subtle.deriveBits(
+        { name: "HKDF", hash: "SHA-256", salt: salt2,
+          info: typeof info === "string" ? new TextEncoder().encode(info) : info }, k, len * 8));
+    };
+    const info = new Uint8Array([...new TextEncoder().encode("WebPush: info\0"),
+      ...b64urlDecode(recvPub), ...senderPub]);
+    const ikm = await hkdf(shared, authSecret, info, 32);
+    const cek = await hkdf(ikm, salt, "Content-Encoding: aes128gcm\0", 16);
+    const nonce = await hkdf(ikm, salt, "Content-Encoding: nonce\0", 12);
+    const aesKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["decrypt"]);
+    const plain = new Uint8Array(await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce }, aesKey, cipher));
+    assert.equal(new TextDecoder().decode(plain.slice(0, -1)),
+      JSON.stringify({ title: "t", body: "hello" }));
+    assert.equal(plain[plain.length - 1], 2);
+  }
+  const c = await (await worker.fetch(req("/api/me/create", "POST", null, {}), env)).json();
+  assert.equal((await worker.fetch(req("/api/me/push", "POST", c.code,
+    { subscription: { endpoint: "http://bad", keys: {} } }), env)).status, 400);
+  const subRes = await worker.fetch(req("/api/me/push", "POST", c.code, { subscription }), env);
+  assert.equal(subRes.status, 200);
+  assert.equal((await subRes.json()).pushSubs, 1);
+  const beforePush = sent.length;
+  const pushTest = await worker.fetch(req("/api/me/test", "POST", c.code,
+    { channel: "inapp" }), env);
+  const pushTestBody = await pushTest.json();
+  assert.equal(pushTest.status, 200);
+  assert.equal(pushTestBody.push.sent, 1, "站內測試應發 Web Push");
+  assert.ok(sent.slice(beforePush).some(x => x.url === subscription.endpoint));
+  const unsub = await worker.fetch(req("/api/me/push", "DELETE", c.code,
+    { endpoint: subscription.endpoint }), env);
+  assert.equal((await unsub.json()).pushSubs, 0);
 } finally {
   globalThis.fetch = realFetch;
 }

@@ -133,3 +133,25 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
   （「剛收到」徽章），訊息改「已寫入下方紀錄，已捲到紀錄給你確認」。
 - sweep 補站內標籤不誤導＋測試紀錄捲入視野案例，78 PASS / 0 FAIL；
   test_worker 補頁面標籤/捲動斷言與 deliveries 內容斷言，全過。
+
+## 2026-12-24 07:27–07:33 更新：站內紀錄白話＋個人碼不失效＋PWA 手機跳通知
+- 站內測試「沒收到」根源：inapp 只寫頁面下方紀錄、標籤「站內／Muse 聊天」
+  誤導。改名「站內紀錄」，通知設定頁文案改白話（每管道一句話講清在哪
+  收到：站內只在這頁看、Discord/LINE/Telegram/WhatsApp 手機跳通知要串
+  自己的；個人碼=鑰匙、複製個人連結備份；按鈕加用途註記）。按測試後
+  自動捲到紀錄區並高亮最新一筆。
+- 個人碼短時間變無效根源（伺服器訂閱還在，07:30 profiles=1）：前端
+  loadMe 任何非 200 就清掉本機碼，網址/貼上找回未驗證就覆寫好碼。修：
+  讀不到重試 3 次且永不清碼、網址碼驗證成功才存、壞連結自動改用原本
+  設定、貼錯碼保留原設定、碼另存 cookie 備份、未備份個人連結主動提醒。
+  sweep 補建立→重整→壞連結找回案例。
+- PWA：/manifest.webmanifest（standalone、192/512 icon）、/sw.js
+  （push showNotification、點擊開通知設定）、apple-touch-icon、加入
+  主畫面引導（iOS Safari 分享→加入主畫面；in-app browser 明講不行、
+  改用 Safari/Chrome；Android beforeinstallprompt 按鈕）。
+- Web Push：VAPID 私鑰只存 KV（collector 認證端點寫入，不進 repo/聊天），
+  訂閱綁個人碼（每人最多 5 裝置、失效 404/410 自動清理）；站內管道開啟
+  時達標與測試通知都發 Web Push（RFC8291 aes128gcm，加密往返測試全過）。
+  未授權/不支援狀態白話顯示。真機鎖屏顯示待使用者加入主畫面後實測確認。
+- sweep 88 PASS / 0 FAIL（390＋1280，含 PWA manifest/SW/icon、加入主畫面
+  引導、站內可見性、重整/壞連結）；test_worker/test_slim 全過。
