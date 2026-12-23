@@ -474,36 +474,40 @@ const PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <title>彩球監測通知站（網頁版個人版）</title>
 <meta name="description" content="16 種大小單雙 streak 即時監控，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
 <style>
-*{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#f4f6f9;color:#16233a;margin:0;padding:14px}
-.wrap{max-width:960px;margin:auto}h1{font-size:22px;margin:4px 0}.sub{color:#5b6b82;font-size:14px;line-height:1.6}
-.tabs{display:flex;gap:8px;margin:14px 0}.tabs button{flex:1;padding:12px;border:0;border-radius:999px;background:#e6ebf2;font-size:16px;font-weight:700}
-.tabs button.on{background:#1a56db;color:#fff}
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0b1220;color:#e8eef7;margin:0;padding:14px}
+.wrap{max-width:960px;margin:auto}h1{font-size:22px;margin:4px 0}.sub{color:#9fb0c7;font-size:14px;line-height:1.6}
+.tabs{display:flex;gap:8px;margin:14px 0}.tabs button{flex:1;padding:12px 4px;border:0;border-radius:999px;background:#1c2a44;color:#9fb0c7;font-size:15px;font-weight:700;white-space:nowrap}
+.tabs button.on{background:#e8eef7;color:#0b1220}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
-.card{background:#fff;border-radius:14px;padding:14px;box-shadow:0 1px 4px rgba(20,40,80,.08);margin-bottom:12px}
+.card{background:#141f33;border-radius:14px;padding:14px;box-shadow:0 1px 4px rgba(20,40,80,.08);margin-bottom:12px}
 .card b{font-size:15px}.big{font-size:26px;font-weight:800}.warn{color:#c0392b}
-.bar{height:8px;background:#e6ebf2;border-radius:4px;overflow:hidden;display:flex;margin-top:8px}
-.bar i{display:block;height:100%}.meta{color:#5b6b82;font-size:13px;margin-top:6px;line-height:1.6}
+.bar{height:8px;background:#1c2a44;border-radius:4px;overflow:hidden;display:flex;margin-top:8px}
+.bar i{display:block;height:100%}.meta{color:#9fb0c7;font-size:13px;margin-top:6px;line-height:1.6}
 label{display:block;font-size:14px;font-weight:700;margin:12px 0 4px}
-input,select{width:100%;padding:11px;border:1px solid #c9d4e4;border-radius:10px;font-size:16px;background:#fff}
+input,select{width:100%;padding:11px;border:1px solid #2c3d5c;border-radius:10px;font-size:16px;background:#0f1930;color:#e8eef7}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:140px}
 .chk{display:flex;align-items:center;gap:8px;font-weight:600;margin:8px 0}.chk input{width:22px;height:22px;flex:none}
 .streams{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px}
 @media(max-width:560px){.streams{grid-template-columns:1fr}}
 .btn{padding:12px 18px;border:0;border-radius:999px;background:#1a56db;color:#fff;font-size:16px;font-weight:700;margin:10px 6px 0 0}
-.btn.alt{background:#e6ebf2;color:#16233a}.btn.danger{background:#c0392b}
+.btn.alt{background:#1c2a44;color:#e8eef7}.btn.danger{background:#c0392b}
 .msg{font-size:14px;margin-top:10px;line-height:1.6}.ok{color:#137333}.err{color:#c0392b}
-footer{color:#5b6b82;font-size:13px;line-height:1.8;margin-top:22px;background:#fff;border-radius:14px;padding:14px}
-a{color:#1a56db}.hidden{display:none}
+footer{color:#9fb0c7;font-size:13px;line-height:1.8;margin-top:22px;background:transparent;border-radius:14px;padding:14px}
+a{color:#7db3ff}.warncard{background:#3a1414;border-radius:14px;padding:14px;line-height:1.7;font-size:14px;margin:12px 0}.warncard b{color:#ff5a5a}.refresh{float:right}.table{width:100%;border-collapse:collapse;font-size:13px}.table td,.table th{padding:7px 4px;border-bottom:1px solid #22314e;text-align:right}.table td:first-child,.table th:first-child{text-align:left}.hidden{display:none}
 </style></head><body><div class="wrap">
-<h1>🎱 彩球監測通知站</h1>
-<div class="sub">16 種大小單雙 streak 即時監控・每個人各自的通知設定（網頁版個人版）<br><span id="upd">載入中…</span></div>
-<div class="tabs"><button id="tab-live" class="on">即時監控</button><button id="tab-me">我的通知</button></div>
+<div class="sub">16 種大小單雙・通知門檻每人可在通知設定自訂・後台每 2 分鐘刷新（即時監控頁每 60 秒）・時間皆台北時間<br><span id="upd">載入中…</span></div>
+<div style="text-align:right"><button class="btn" id="btn-refresh" style="margin-top:6px">立即刷新</button></div>
+<div class="warncard"><b>18+ 警語</b> 未滿 18 歲請勿使用。本站僅供開獎資料監測、統計與模擬，不提供投注或下單服務；每期開獎獨立隨機，過去連續與回測結果不代表未來，任何策略均不保證獲利。<a href="#footer">完整聲明</a></div>
+<div class="tabs"><button id="tab-live" class="on">即時監控</button><button id="tab-stats">統計</button><button id="tab-analysis">分析</button><button id="tab-me">通知設定</button></div>
 
 <section id="view-live"><div class="grid" id="grid"></div></section>
+<section id="view-stats" class="hidden"><div class="card"><b>統計（近 300 期分布與最長連期）</b><div id="stats-body" class="meta">載入中…</div></div></section>
+<section id="view-analysis" class="hidden"><div class="card"><b>分析（回測：達連期後下一期反轉率）</b><div id="analysis-body" class="meta">載入中…</div></div></section>
 
 <section id="view-me" class="hidden">
 <div class="card" id="me-start">
-<b>我的通知（個人版）</b>
+<b>我的通知</b>
+<div class="meta">每個人各自一份，所有管道都能串接</div>
 <div class="meta">不用帳號：建立後會給你一組個人碼，設定存在伺服器，換手機用個人連結就能找回。個人碼等同鑰匙，不要傳給別人。</div>
 <button class="btn" id="btn-create">建立我的通知</button>
 <label>已有個人碼？貼上找回</label>
@@ -558,7 +562,7 @@ a{color:#1a56db}.hidden{display:none}
 </form>
 </section>
 
-<footer>
+<footer id="footer"><b style="color:#e8eef7;font-size:16px">警語聲明與著作財產權</b>
 <p><b>警語聲明</b>：本網站僅供 18 歲以上使用者統計與娛樂參考。開獎每期獨立，回測顯示連續開出同方向不改變下一期機率，無正期望規律；本站不提供下注建議、不代下單、不連結博彩網站。請理性娛樂、量力而為，未滿 18 歲請勿使用。</p>
 <p>資料來源為公開開獎資訊彙整，僅供參考，可能有延遲或錯誤，以官方開獎為準。</p>
 <p>© 2026 彩球監測通知站。網站原創內容（版面、統計呈現、文字）之著作財產權屬本站所有，未經授權不得重製、改作、散布或作商業使用；開獎號碼與遊戲名稱之權利屬原權利人。</p>
@@ -587,16 +591,23 @@ async function load(){
         '<div class="meta">近15期 '+esc((st.recent||[]).join(' '))+'</div>';
       g.appendChild(d);
     }
+    const rows=CATALOG.map(([id,name])=>{const st=(s.streams||{})[id]||{};const p=st.stats300?.pct||{};
+      return '<tr><td>'+esc(st.name||name)+'</td><td>'+Object.entries(p).map(([k,v])=>esc(k)+' '+Number(v)+'%').join('／')+'</td><td>'+(st.stats300?.longest_same??'—')+'</td><td>'+(st.stats300?.longest_alt??'—')+'</td><td>'+(st.history_n??'—')+'</td></tr>'}).join('');
+    $('stats-body').innerHTML='<table class="table"><tr><th>種別</th><th>近300期分布</th><th>最長一樣</th><th>最長交替</th><th>樣本期數</th></tr>'+rows+'</table>';
+    const bt=s.backtest||{};
+    const brows=[5,6,7,8,9].map(n=>{const b=bt[n]||{};
+      return '<tr><td>連 '+n+' 期</td><td>'+(b.same?.reversal_pct??'—')+'%（'+(b.same?.triggers??0)+' 次）</td><td>'+(b.alt?.reversal_pct??'—')+'%（'+(b.alt?.triggers??0)+' 次）</td></tr>'}).join('');
+    $('analysis-body').innerHTML='<table class="table"><tr><th>門檻</th><th>連續一樣後反轉</th><th>連續交替後反轉</th></tr>'+brows+'</table><div class="meta" style="margin-top:8px">每期獨立，連期不改變下一期機率；反轉率接近 50%，回測顯示無正期望規律，任何策略均不保證獲利。</div>';
   }catch(e){ $('upd').textContent='載入失敗，稍後自動重試'; }
 }
 function show(tab){
-  $('view-live').classList.toggle('hidden',tab!=='live');
-  $('view-me').classList.toggle('hidden',tab!=='me');
-  $('tab-live').classList.toggle('on',tab==='live');
-  $('tab-me').classList.toggle('on',tab==='me');
+  for(const t of ['live','stats','analysis','me']){
+    $('view-'+t).classList.toggle('hidden',tab!==t);
+    $('tab-'+t).classList.toggle('on',tab===t);
+  }
 }
-$('tab-live').onclick=()=>show('live');
-$('tab-me').onclick=()=>show('me');
+for(const t of ['live','stats','analysis','me']) $('tab-'+t).onclick=()=>show(t);
+$('btn-refresh').onclick=()=>load();
 for(const sel of ['f-threshold','f-strategyN'])
   for(let n=7;n<=12;n++){const o=document.createElement('option');o.value=n;o.textContent='連 '+n+' 期';$(sel).appendChild(o)}
 $('f-streams').innerHTML=CATALOG.map(([id,name])=>
@@ -675,7 +686,7 @@ $('btn-delete').onclick=async()=>{
   $('me-form').classList.add('hidden'); $('me-start').classList.remove('hidden');
 };
 load(); setInterval(load,60000); loadMe();
-if(new URLSearchParams(location.search).get('tab')==='me') show('me');
+const qt=new URLSearchParams(location.search).get('tab'); if(['stats','analysis','me'].includes(qt)) show(qt);
 </script></body></html>`;
 
 export default {
