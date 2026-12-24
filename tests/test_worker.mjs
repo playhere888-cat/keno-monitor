@@ -207,6 +207,9 @@ try {
     "loadMe 不得因讀不到就清掉本機裝置身分");
   assert.ok(!page.includes("彩球顯示／通知選擇") && page.includes("streamdisplay") &&
     page.includes("④ 進階"), "種別顯示/通知合併一處、進階摺疊");
+  assert.ok(page.includes("records-toggle") && page.includes("deliveries.slice(0, 5)") &&
+    page.includes("展開全部") && page.includes("今日瀏覽") && !page.includes("擁有者"),
+    "紀錄超過5則縮放、瀏覽人數、無擁有者區塊");
   assert.ok(page.includes("notify-records") && page.includes("scrollIntoView"),
     "站內測試後須捲到紀錄區讓使用者當下確認");
   assert.ok(!page.includes("sp6688"), "無投注站連結");
@@ -482,7 +485,8 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
   function setup(profile, handler) {
     const kv = new Map([["collector:token_hash", HASH], ["push:vapid", JSON.stringify(vapid)],
       ["idx:me", '["me:u"]'], ["idx:sub", "[]"], ["state", JSON.stringify(st("1", "1", 6))],
-      ["me:u", JSON.stringify({ sentKeys: [], sentByChannel: {}, deliveries: [], count: 0, ...profile,
+      ["me:u", JSON.stringify({ sentKeys: [], sentByChannel: {}, deliveries: [], count: 0,
+        createdAt: "2026-12-24T16:00:00+08:00", ...profile,
         settings: { enabled: true, ...profile.settings } })]]);
     const env = { KV: { get: async (k, t) => { const v = kv.get(k) ?? null; return v && t === "json" ? JSON.parse(v) : v; },
       put: async (k, v) => { kv.set(k, v); }, delete: async k => { kv.delete(k); }, list: async () => ({ keys: [] }) } };
@@ -605,11 +609,11 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
 // 精簡通知文案（2026-12-24）：一行看完、警語最短一句、無長串/來源/空間字樣
 const fh = formatHits([
   { name: "Oregon Keno 總和大小", mode: "策略訊號", strategy: true, length: 9,
-    last: "小", hand: 3, cap: 6, direction: "大", period: "3771985" },
+    last: "小", hand: 3, cap: 6, betUnits: 4, direction: "大", period: "3771985" },
   { name: "Oregon Keno BullsEye單雙", mode: "連續交替", length: 7, last: "雙", period: "3771985" },
 ]);
 assert.equal(fh.split("\n")[0],
-  "🎱 Oregon Keno 總和大小｜連小 9期・策略第3/6手，反邊大（期別3771985）");
+  "🎱 Oregon Keno 總和大小｜連小 9期・策略第3/6手，注碼4單位，買大（期別3771985）");
 assert.equal(fh.split("\n")[1],
   "🎱 Oregon Keno BullsEye單雙｜交替 7期，最新雙（期別3771985）");
 assert.equal(fh.split("\n")[2], "僅統計，不提供下注建議。");
@@ -617,3 +621,28 @@ assert.ok(!/最近值|monitor\.py|空間|streak 通知/.test(fh));
 assert.ok(formatHitLine({ name: "希臘基諾彩 總和大小", mode: "連續一樣",
   length: 7, last: "大", period: "1" }).length <= 60);
 console.log("formatHits concise PASS");
+
+// 一次性公告 + 瀏覽人數（2026-12-24）
+{
+  const { announceHit, ANNOUNCE, handleView } = await import("../worker.js");
+  const old = { settings: { enabled: true }, sentKeys: [], createdAt: "2026-12-24T10:00:00+08:00" };
+  assert.equal(announceHit(old).key, ANNOUNCE.key);
+  assert.equal(announceHit({ ...old, sentKeys: [ANNOUNCE.key] }), null, "只發一次");
+  assert.equal(announceHit({ ...old, createdAt: "2026-12-24T16:00:00+08:00" }), null, "公告後新訂閱不發");
+  assert.equal(announceHit({ ...old, settings: { enabled: false } }), null);
+  assert.ok(!/https?:/.test(formatHits([announceHit(old)])), "公告不附連結");
+  const kv = new Map();
+  const env = { KV: { get: async k => kv.get(k) ?? null,
+    put: async (k, v) => { kv.set(k, v); }, delete: async k => { kv.delete(k); },
+    list: async () => ({ keys: [] }) } };
+  const post = vid => handleView(new Request("https://x/api/view", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vid }) }), env)
+    .then(r => r.json());
+  assert.deepEqual([(await post("device-aaaa")).today, (await post("device-aaaa")).total], [1, 1], "同裝置去重");
+  const v2 = await post("device-bbbb");
+  assert.deepEqual([v2.today, v2.total], [2, 2]);
+  const bad = await handleView(new Request("https://x/api/view", { method: "POST",
+    body: JSON.stringify({ vid: "x" }) }), env);
+  assert.equal(bad.status, 400);
+  console.log("ANNOUNCE+VIEW TESTS PASS");
+}

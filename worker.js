@@ -248,17 +248,24 @@ export function evaluatePersonal(settings, state, sentKeys, todayCount) {
       }
       if (todayCount + out.length >= cfg.dailyCap) return out;
     }
-    if (cfg.strategyEnabled && st.same >= cfg.strategyN && st.last) {
-      const hand = st.same - cfg.strategyN + 1;
-      if (hand <= cap) {
-        const key = `strategy|${id}|${period}`;
-        if (!sentKeys.has(key))
-          out.push({ stream: id, name: st.name, mode: "策略訊號",
-                     length: st.same, last: st.last, period, key, strategy: true,
-                     hand, cap, direction: OPPOSITE[st.last] || "",
-                     variant: cfg.strategyVariant });
+    // 策略定版：連期進場反邊、輸加倍、贏停手、等下一次連期；交替買中斷邊
+    if (cfg.strategyEnabled && st.last) {
+      const altMode = !(st.same >= cfg.strategyN) && (st.alt || 0) >= cfg.strategyN;
+      const streak = altMode ? st.alt : st.same;
+      if (streak >= cfg.strategyN) {
+        const hand = streak - cfg.strategyN + 1;
+        if (hand <= cap) {
+          const key = `strategy|${id}|${period}`;
+          if (!sentKeys.has(key))
+            out.push({ stream: id, name: st.name, mode: "策略訊號",
+                       length: streak, last: st.last, period, key, strategy: true,
+                       altMode, hand, cap,
+                       betUnits: cfg.strategyVariant.startsWith("mart") ? 2 ** (hand - 1) : 1,
+                       direction: altMode ? st.last : (OPPOSITE[st.last] || ""),
+                       variant: cfg.strategyVariant });
+        }
+        if (todayCount + out.length >= cfg.dailyCap) return out;
       }
-      if (todayCount + out.length >= cfg.dailyCap) return out;
     }
   }
   return out;
@@ -266,9 +273,10 @@ export function evaluatePersonal(settings, state, sentKeys, todayCount) {
 
 // 精簡文案（2026-12-24 使用者：刪除多餘的字）：一行看完，警語最短一句。
 export function formatHitLine(h) {
+  if (h.text) return h.text;
   const meta = h.period ? `（期別${h.period}）` : "";
   if (h.strategy)
-    return `🎱 ${h.name}｜連${h.last} ${h.length}期・策略第${h.hand}/${h.cap}手，反邊${h.direction}${meta}`;
+    return `🎱 ${h.name}｜${h.altMode ? "交替" : "連" + h.last} ${h.length}期・策略第${h.hand}/${h.cap}手，注碼${h.betUnits || 1}單位，買${h.direction}${meta}`;
   if (h.mode === "連續交替")
     return `🎱 ${h.name}｜交替 ${h.length}期，最新${h.last}${meta}`;
   return `🎱 ${h.name}｜連${h.last} ${h.length}期${meta}`;
@@ -542,12 +550,29 @@ async function indexRemove(env, idxKey, key) {
 // 只補送那個管道。進下一期/連續中斷也不放棄（2026-12-24 對帳：舊版只補仍成立的
 // 命中，2–5 分鐘後新期一到就丟棄＝漏發）；上限 6 次/60 分鐘，逾期標 failed 留紀錄。
 // 舊資料沒有 retry 欄位，所以上線當下不會重送歷史通知。
+// 一次性提醒（2026-12-24 使用者：改完跳一次提醒給有訂閱的人）：
+// 只發給公告時刻前已建立的訂閱者，sentKeys 去重只發一次，失敗走既有 retry。
+export const ANNOUNCE = {
+  key: "announce|unified-public-20261224",
+  cutoff: "2026-12-24T15:15:00+08:00",
+  text: "🎱 通知已統一公用版，各自設定各自收到",
+};
+export function announceHit(profile) {
+  if (!profile?.settings?.enabled) return null;
+  if ((profile.sentKeys || []).includes(ANNOUNCE.key)) return null;
+  if (profile.createdAt && profile.createdAt >= ANNOUNCE.cutoff) return null;
+  return { key: ANNOUNCE.key, name: "通知統一公用版", mode: "公告",
+           length: 0, last: "", period: "", text: ANNOUNCE.text };
+}
+
 async function dispatchProfile(env, key, state, today) {
   const profile = await store(env).get(key, "json");
   if (!profile) return { gone: true };
   if (!profile.settings?.enabled) return {};
   const count = profile.countDate === today ? (profile.count || 0) : 0;
-  const fresh = evaluatePersonal(profile.settings, state, new Set(profile.sentKeys || []), count);
+  const ann = announceHit(profile);
+  const fresh = [...(ann ? [ann] : []),
+    ...evaluatePersonal(profile.settings, state, new Set(profile.sentKeys || []), count)];
   const retry = profile.retry || {}, hadRetry = Object.keys(retry).length > 0;
   if (!fresh.length && !hadRetry) return { active: true };
   const current = new Map(hadRetry ? evaluatePersonal({ ...profile.settings, dailyCap: 200 },
@@ -673,6 +698,48 @@ async function dispatchPersonal(env, state) {
 }
 
 
+// ---- 瀏覽人數（2026-12-24 使用者追加）----
+// 定義：今日瀏覽人數＝台北日期內不重複裝置數；累計瀏覽人數＝不重複裝置總數。
+// 前端隨機裝置碼只送 SHA-256 雜湊後存去重標記，不存 IP/UA/個資；
+// 計數器只存總數。網頁版與空間版共用同一池（CORS 開放此端點）。
+const VIEW_CORS = { "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type" };
+export async function handleView(request, env) {
+  const today = taipeiDate();
+  const readCounts = async () => ({
+    today: Number(await store(env).get("views:day:" + today)) || 0,
+    total: Number(await store(env).get("views:total")) || 0,
+    date: today,
+  });
+  if (request.method === "GET")
+    return Response.json({ ok: true, ...(await readCounts()) }, { headers: VIEW_CORS });
+  const body = await request.json().catch(() => null);
+  const vid = String(body?.vid || "");
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(vid))
+    return Response.json({ ok: false, error: "bad_vid" }, { status: 400, headers: VIEW_CORS });
+  const hash = (await sha256hex("view:" + vid)).slice(0, 32);
+  const dayMark = `viewed:${today}:${hash}`, everMark = `viewed:ever:${hash}`;
+  const [seenDay, seenEver] = await Promise.all([
+    store(env).get(dayMark), store(env).get(everMark)]);
+  const counts = await readCounts();
+  if (!seenDay) {
+    counts.today += 1;
+    await Promise.all([
+      store(env).put(dayMark, "1", { expirationTtl: 172800 }),
+      store(env).put("views:day:" + today, String(counts.today), { expirationTtl: 172800 }),
+    ]);
+  }
+  if (!seenEver) {
+    counts.total += 1;
+    await Promise.all([
+      store(env).put(everMark, "1"),
+      store(env).put("views:total", String(counts.total)),
+    ]);
+  }
+  return Response.json({ ok: true, ...counts }, { headers: VIEW_CORS });
+}
+
 // ---- collector 認領（claim-on-first-use，消除兩邊對字串） ----
 // KV 只存 token 的 SHA-256 hash；認領成功後 KV 有 hash 即永久拒絕再認領。
 // CLAIM_OPEN var 只在部署認領窗口短暫開 1，認領後推 0 關閉（雙保險）。
@@ -772,7 +839,10 @@ async function dispatchTelegram(env, state, prev) {
     subs++;
     const sent = new Set(sub.sentKeys || []);
     const count = sub.countDate === today ? (sub.count || 0) : 0;
-    const hits = evaluateSubscriber(sub.settings, state, prev?.periods, sent, count);
+    const ann = sent.has(ANNOUNCE.key) ? null
+      : { key: ANNOUNCE.key, name: "通知統一公用版", mode: "公告", length: 0, last: "", period: "", text: ANNOUNCE.text };
+    const hits = [...(ann ? [ann] : []),
+      ...evaluateSubscriber(sub.settings, state, prev?.periods, sent, count)];
     if (!hits.length) continue;
     const res = await tgSend(env, sub.chatId, formatHits(hits) + "\n/stop 退訂");
     if (res.ok) {
@@ -860,6 +930,7 @@ export function decodeEpisodes(text) {
 export function simulateEpisodes(eps, base, bankroll, payout, cap) {
   let bal = bankroll, minBal = bankroll, pnl = 0, wagered = 0;
   let settled = 0, wins = 0, busts = 0, ties = 0, opens = 0, ruinAt = null, worst = 0;
+  let maxBet = 0, consec = 0, maxConsec = 0;
   const curve = [bal];
   for (let i = 0; i < eps.length; i++) {
     const { losses, end } = eps[i];
@@ -869,12 +940,14 @@ export function simulateEpisodes(eps, base, bankroll, payout, cap) {
       const bet = base * 2 ** (k - 1);
       if (k <= losses) {
         if (bal < bet) { ruinAt = i + 1; break; }
-        bal -= bet; ep -= bet; wagered += bet;
+        bal -= bet; ep -= bet; wagered += bet; maxBet = Math.max(maxBet, bet);
+        consec++; maxConsec = Math.max(maxConsec, consec);
         minBal = Math.min(minBal, bal);
         if (k === cap) { busts++; done = true; }
       } else if (end === "w") {
         if (bal < bet) { ruinAt = i + 1; break; }
         bal += bet * (payout - 1); ep += bet * (payout - 1); wagered += bet;
+        maxBet = Math.max(maxBet, bet); consec = 0;
         wins++; done = true; break;
       } else if (end === "t") { ties++; done = true; break; }
       else break;
@@ -890,6 +963,7 @@ export function simulateEpisodes(eps, base, bankroll, payout, cap) {
            wagered, pnl, bankrollStart: bankroll, bankrollEnd: bal,
            bankrollMin: minBal, maxDrawdown: dd, worstEpisode: worst,
            ruin: ruinAt !== null, ruinAtTrigger: ruinAt, curve,
+           maxBet, maxConsecLosing: maxConsec,
            winPct: wins + busts ? Math.round(wins * 100 / (wins + busts) * 100) / 100 : null,
            roiPct: wagered ? Math.round(pnl * 100 / wagered * 100) / 100 : null };
 }
@@ -1522,6 +1596,8 @@ function streakDist(cells, modeWord, selectedLen, clickable) {
 
 // ---- 全域狀態 ----
 let S = null;            // /api/state（live）
+let VIEWS = null;        // 瀏覽人數（今日/累計不重複裝置）
+let recordsExpanded = false; // 通知紀錄超過5則縮放（預設只顯示最新5則）
 let A = null;            // /api/analysis（懶載）
 let profile = null;      // 個人設定（publicProfile）
 let botUsername = null;
@@ -1547,10 +1623,14 @@ function streamOf(id) {
     ((cfg.modeSame && same >= cfg.threshold) || (cfg.modeAlt && alt >= cfg.threshold));
   const length = cfg.modeSame && same >= cfg.threshold ? same : alt;
   let signal = null;
-  if (cfg.strategyEnabled && same >= cfg.strategyN && st.last) {
+  if (cfg.strategyEnabled && st.last && (same >= cfg.strategyN || alt >= cfg.strategyN)) {
     const cap = (VARIANTS.find(([v]) => v === cfg.strategyVariant) || [])[2] || 6;
-    const hand = same - cfg.strategyN + 1;
-    signal = { hand, cap, capped: hand > cap, direction: OPP[st.last], streak: same };
+    const altMode = !(same >= cfg.strategyN);
+    const streak = altMode ? alt : same;
+    const hand = streak - cfg.strategyN + 1;
+    signal = { hand, cap, capped: hand > cap, altMode,
+      betUnits: cfg.strategyVariant.startsWith("mart") ? 2 ** (Math.min(hand, cap) - 1) : 1,
+      direction: altMode ? st.last : OPP[st.last], streak };
   }
   return { id, name, game: id.split(".")[0], same, alt, last: st.last || null,
            recent: st.recent || [],
@@ -1630,6 +1710,8 @@ function renderLive() {
     '<span>接近' + TH + '期 <b>' + near.length + " 種</b></span>" +
     '<span>最長 <b>' + (top ? top.best + " 期" : "—") + "</b>" +
     (top ? " " + esc(top.name) : "") + "</span>" +
+    '<span>今日瀏覽 <b>' + (VIEWS ? VIEWS.today : "—") + ' 人</b></span>' +
+    '<span>累計 <b>' + (VIEWS ? VIEWS.total : "—") + ' 人</b></span>' +
     '<span class="ml-auto">更新 <b>' + (S.updated_at ? fmtTime(S.updated_at) : "—") + "</b></span></div>";
   // 策略訊號卡
   const stratN = cfg.strategyN, variantLabel =
@@ -1645,12 +1727,12 @@ function renderLive() {
     sigBody = '<ul class="rows">' + signals.map(s => {
       const sig = s.signal;
       return '<li class="flex" style="font-size:14px">' + ball(sig.direction, "sm") +
-        '<span style="font-weight:700">' + esc(s.name) + '</span><span class="meta">連' +
-        esc(s.last) + " " + sig.streak + ' 期</span><span class="ml-auto" style="font-weight:900;color:' +
+        '<span style="font-weight:700">' + esc(s.name) + '</span><span class="meta">' +
+        (sig.altMode ? "交替 " : "連" + esc(s.last) + " ") + sig.streak + ' 期</span><span class="ml-auto" style="font-weight:900;color:' +
         (sig.capped ? "var(--dim)" : "var(--accent)") + '">' +
         (sig.capped ? "已追滿 " + sig.cap + " 手"
-          : sig.hand === 1 ? "進場押" + sig.direction
-          : "追打第 " + sig.hand + "/" + sig.cap + " 手押" + sig.direction) + "</span></li>";
+          : sig.hand === 1 ? "第1手注碼" + sig.betUnits + "單位買" + sig.direction
+          : "第" + sig.hand + "/" + sig.cap + "手注碼" + sig.betUnits + "單位買" + sig.direction) + "</span></li>";
     }).join("") + "</ul>";
   const sigCard = signals.length ? card("策略訊號", "連 " + stratN + " 期押反邊進場 · " + variantLabel, sigBody) : "";
   // 5 遊戲最新期號
@@ -1833,11 +1915,15 @@ function renderMonitor() {
   h += card(null, null,
     '<details data-d="records"><summary style="font-size:16px">通知紀錄</summary>' +
     (deliveries.length
-      ? '<ul class="rows">' + deliveries.map(d =>
+      ? '<ul class="rows">' + (recordsExpanded ? deliveries : deliveries.slice(0, 5)).map(d =>
           '<li class="flex" style="font-size:14px">' + ball(d.last, "sm") +
           '<span style="font-weight:700">' + esc(d.name) + '</span><span style="color:var(--alert)">' +
           esc(d.mode) + (d.length ? " " + d.length + " 期" : "") + '</span><span class="meta">期號 ' +
-          esc(d.period) + '</span><span class="meta ml-auto">' + fmtTime(d.at) + "</span></li>").join("") + "</ul>"
+          esc(d.period) + '</span><span class="meta ml-auto">' + fmtTime(d.at) + "</span></li>").join("") + "</ul>" +
+        (deliveries.length > 5
+          ? '<button type="button" class="btn alt" data-act="records-toggle" style="margin-top:8px">' +
+            (recordsExpanded ? "收起（只顯示最新 5 則）" : "展開全部 " + deliveries.length + " 則") + "</button>"
+          : "")
       : '<p class="meta" style="margin-top:8px">' +
         (profile ? "尚無通知紀錄。任一種連到 " + TH + " 期一樣或交替時會出現在這裡，延續每期各記一筆直到中斷。"
                  : "建立「我的通知」後，達你的門檻的通知會記在這裡。") + "</p>") +
@@ -2210,6 +2296,7 @@ function simulatorHtml() {
       kpi("本金起訖", num(r.bankrollStart) + " → " + num(r.bankrollEnd),
           r.ruin ? "第 " + r.ruinAtTrigger + " 次觸發爆倉停算"
                  : "最低 " + num(r.bankrollMin) + " · 最大回撤 " + num(r.maxDrawdown) +
+                   " · 最大注碼 " + num(r.maxBet) + " · 最大連輸 " + r.maxConsecLosing + " 手" +
                    " · 最差單次 " + signed(r.worstEpisode),
           r.ruin ? "var(--bad)" : null) + "</div>" +
       '<div class="altbox" style="margin-top:12px">' + curveSvg(r.curve) +
@@ -2217,7 +2304,7 @@ function simulatorHtml() {
       " 次、結算 " + num(r.settled) + " 次 · 來源：公開開獎頁彙整 · 計算於 " +
       fmtTime(A.computed_at) + "（台北）。本金不足下下一手即爆倉停算；和局退款、未結算不進損益。合併含同遊戲相關性且希臘長歷史主導，獲利數字不可當證據。</p></div>";
   }
-  return card("模擬下單計算", "連期反壓、沒開出雙倍反壓 · 只模擬不下注",
+  return card("模擬下單計算", "連期進場反邊、輸加倍、贏停手等下一次連期 · 只模擬不下注",
     '<div class="formgrid">' +
     '<label class="f">起始注<input aria-label="起始注" inputmode="decimal" type="text" data-sim="base" value="' + esc(simSel.base) + '"></label>' +
     '<label class="f">本金<input aria-label="本金" inputmode="decimal" type="text" data-sim="bankroll" value="' + esc(simSel.bankroll) + '"></label>' +
@@ -2635,13 +2722,17 @@ function renderNotify() {
     '<p style="margin:0 0 6px;font-size:14px;font-weight:700">我的通知紀錄</p>' +
     '<p class="small" style="margin:0 0 6px">只在這裡看，不會推到 Muse 聊天；開著頁面即時更新。</p>' +
     (deliveries.length
-      ? '<ul class="rows">' + deliveries.map((x, i) =>
+      ? '<ul class="rows">' + (recordsExpanded ? deliveries : deliveries.slice(0, 5)).map((x, i) =>
           '<li' + (flashRecord && i === 0 ? ' class="flash"' : "") +
           ' style="font-size:14px"><span style="font-weight:700">' + esc(x.name) + "</span> " +
           (flashRecord && i === 0 ? '<span class="badge" style="background:var(--good)">剛收到</span> ' : "") +
           esc(x.mode) + (x.length ? " " + x.length + " 期（最新 " + esc(x.last) + "）" : "") +
           ' <span class="small">期號 ' + esc(x.period) + '</span><span class="small" style="display:block">' +
-          fmtTime(x.at) + "（台北）· " + esc(resultText(x.results)) + "</span></li>").join("") + "</ul>"
+          fmtTime(x.at) + "（台北）· " + esc(resultText(x.results)) + "</span></li>").join("") + "</ul>" +
+        (deliveries.length > 5
+          ? '<button type="button" class="btn alt" data-act="records-toggle" style="margin-top:8px">' +
+            (recordsExpanded ? "收起（只顯示最新 5 則）" : "展開全部 " + deliveries.length + " 則") + "</button>"
+          : "")
       : '<p class="meta">尚無紀錄。達你的門檻時會出現在這裡，延續每期各記一筆直到中斷。</p>'),
     "notify-records");
   el.innerHTML = h;
@@ -2817,6 +2908,8 @@ document.addEventListener("click", async e => {
   if (ds.tab) return show(ds.tab);
   if (ds.jump) return $(ds.jump)?.scrollIntoView({ behavior: "smooth", block: "start" });
   if (ds.act === "refresh") return load(true);
+  if (ds.act === "records-toggle") { recordsExpanded = !recordsExpanded;
+    return tab === "notify" ? renderNotify() : renderLive(); }
   if (ds.act === "health-rerun") return renderHealth();
   if (ds.mfilter) { monitorFilter = ds.mfilter; renderMonitor();
     $("monitor-details").open = true; return; }
@@ -2998,6 +3091,17 @@ function scheduleRefresh() {
   if (profile && code) storeCode(code);
   await refreshPushState();
   renderNotify();
+  (async () => { // 瀏覽人數：隨機裝置碼本機存，伺服器只存雜湊去重
+    try {
+      let vid = localStorage.getItem("keno_vid");
+      if (!vid) { vid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        localStorage.setItem("keno_vid", vid); }
+      const r = await fetch("/api/view", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vid }) });
+      const d = await r.json();
+      if (d.ok) { VIEWS = d; if (tab === "live") renderLive(); }
+    } catch {}
+  })();
   await load(false, stateReq);
   const qt = new URLSearchParams(location.search).get("tab");
   if (["stats", "analysis", "notify", "health", "me"].includes(qt)) show(qt === "me" ? "notify" : qt);
@@ -3039,6 +3143,10 @@ export default {
       return new Response(`{"ok":${!!raw},"analysis":${raw || null}}`,
         { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=60" } });
     }
+    if (url.pathname === "/api/view" && request.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: VIEW_CORS });
+    if (url.pathname === "/api/view" && ["GET", "POST"].includes(request.method))
+      return handleView(request, env);
     if (url.pathname === "/api/health-check" && request.method === "GET")
       return handleHealthCheck(env);
     if (url.pathname === "/manifest.webmanifest" && request.method === "GET")

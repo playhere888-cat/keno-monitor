@@ -217,6 +217,9 @@ for (const width of WIDTHS) {
   const stripH = await page.evaluate(() =>
     document.querySelector("#kpi-strip")?.getBoundingClientRect().height || 999);
   ok(stripH < 90, `[${width}] KPI 縮成一行條`, String(stripH));
+  const kpiText = await page.locator("#kpi-strip").innerText();
+  ok(kpiText.includes("今日瀏覽") && kpiText.includes("累計"),
+     `[${width}] 瀏覽人數顯示（今日/累計）`, kpiText);
   await checkPage(page, width, "即時監控");
   await clickText(page, "立即刷新");
   ok((await page.locator("#head-status").innerText()).includes("更新於"), `[${width}] 立即刷新`);
@@ -279,6 +282,7 @@ for (const width of WIDTHS) {
      !firstNotify.includes("彩球顯示／通知選擇") &&
      firstNotify.includes("通知門檻（連續幾期）") &&
      !firstNotify.includes("建立我的通知") && !firstNotify.includes("個人碼") &&
+     !firstNotify.includes("擁有者") &&
      !firstNotify.includes("找回"),
      `[${width}] 首次打開免建立直接設定、無帳號入口`);
   const pwa = await page.evaluate(async () => {
