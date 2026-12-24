@@ -297,6 +297,7 @@ try {
   assert.ok(manifest.icons.length >= 2 && manifest.name.includes("彩球"));
   const sw = await (await worker.fetch(req("/sw.js", "GET"), env)).text();
   assert.ok(sw.includes("showNotification") && sw.includes("notificationclick"));
+  assert.ok(sw.includes("renotify: true") && sw.includes("pushsubscriptionchange") && sw.includes("sw-version: 2"), "SW 應 renotify+自動重訂");
   const icon = await worker.fetch(req("/icon-192.png", "GET"), env);
   assert.equal(icon.status, 200);
   assert.equal(icon.headers.get("Content-Type"), "image/png");
@@ -360,6 +361,13 @@ try {
   const pushTestBody = await pushTest.json();
   assert.equal(pushTest.status, 200);
   assert.equal(pushTestBody.push.sent, 1, "站內測試應發 Web Push");
+  assert.equal(pushTestBody.push.devices[0].ok, true, "逐裝置狀態應回報");
+  assert.ok(!JSON.stringify(pushTestBody.push.devices).includes("push.example.com"), "診斷不得洩 endpoint");
+  const diag = await (await worker.fetch(new Request("https://x/api/collector/push-diag", {
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR } }), env)).json();
+  assert.ok(diag.profiles.some(p => p.pushSubs.length === 1 && p.lastPush?.sent === 1), "push-diag 應看到綁定與上次送出");
+  assert.ok(!JSON.stringify(diag).includes("push.example.com"), "push-diag 不得洩 endpoint");
+  assert.equal((await worker.fetch(req("/api/collector/push-diag", "POST", null, {}), env)).status, 401);
   assert.ok(sent.slice(beforePush).some(x => x.url === subscription.endpoint));
   const unsub = await worker.fetch(req("/api/me/push", "DELETE", c.code,
     { endpoint: subscription.endpoint }), env);

@@ -341,7 +341,8 @@ export function publicProfile(profile) {
   return { settings: normalizePersonal(profile.settings), channels,
            deliveries: (profile.deliveries || []).slice(0, 30),
            createdAt: profile.createdAt || null,
-           pushSubs: Array.isArray(profile.pushSubs) ? profile.pushSubs.length : 0 };
+           pushSubs: Array.isArray(profile.pushSubs) ? profile.pushSubs.length : 0,
+           lastPush: profile.lastPush || null };
 }
 
 // 合併前端送來的管道設定：空字串=保留原值、null=清除、非空=更新（驗證格式）。
@@ -521,13 +522,25 @@ export async function sendWebPush(env, subscription, payload) {
 }
 // 對個人訂閱的所有裝置同時發 Web Push；失效訂閱（404/410）自動清理。
 // retry：沒有任何裝置送達、且有裝置是暫時性失敗。
+export function pushHostKind(endpoint) {
+  try { const h = new URL(endpoint).hostname;
+    if (h.endsWith("push.apple.com")) return "apple";
+    if (h.includes("googleapis.com") || h.includes("fcm.googleapis.com")) return "google";
+    if (h.includes("mozilla.com")) return "mozilla";
+    return "other"; } catch { return "other"; }
+}
 export async function sendPushToProfile(env, profile, payload) {
   const subs = Array.isArray(profile.pushSubs) ? profile.pushSubs : [];
   const results = await Promise.all(subs.map(sub => withRetry(() => sendWebPush(env, sub, payload))
-    .catch(e => ({ ok: false, error: String(e).slice(0, 80) }))));
+    .catch(e => ({ ok: false, status: 0, error: String(e).slice(0, 80) }))));
   profile.pushSubs = subs.filter((_, i) => !results[i].gone);
   const sent = results.filter(r => r.ok).length;
-  return { sent, failed: subs.length - sent, subs: subs.length,
+  // 逐裝置診斷（遮罩：只留推播服務類型與 HTTP 狀態，不留 endpoint/金鑰）
+  const devices = subs.map((sub, i) => ({ kind: pushHostKind(sub.endpoint),
+    status: results[i].status || 0, ok: !!results[i].ok,
+    error: results[i].ok ? null : (results[i].error || "send_failed") }));
+  profile.lastPush = { at: new Date().toISOString(), sent, subs: subs.length, devices };
+  return { sent, failed: subs.length - sent, subs: subs.length, devices,
            removed: subs.length - profile.pushSubs.length,
            retry: !sent && results.some(r => r.retry) };
 }
@@ -647,6 +660,7 @@ async function dispatchProfile(env, key, state, today) {
   const at = new Date().toISOString(), firsts = jobs.filter(j => !j.again);
   const removed = new Set(subsBefore.filter(x => !profile.pushSubs.includes(x)).map(x => x.endpoint));
   if (removed.size) live.pushSubs = (live.pushSubs || []).filter(x => !removed.has(x.endpoint));
+  if (profile.lastPush) live.lastPush = profile.lastPush;
   live.sentByChannel = live.sentByChannel || {};
   live.deliveries = live.deliveries || [];
   delete live.retry;
@@ -1099,7 +1113,9 @@ async function handleHealthCheck(env) {
 
 // ---- 個人 API ----
 async function loadProfile(request, env) {
-  const code = request.headers.get("X-Personal-Code") || "";
+  const code = request.headers.get("X-Personal-Code") ||
+    decodeURIComponent((request.headers.get("Cookie") || "")
+      .match(/(?:^|; )keno-personal-code=([^;]*)/)?.[1] || "");
   const key = await profileKey(code);
   if (!key) return { error: "bad_code", status: 401 };
   const profile = await store(env).get(key, "json");
@@ -1209,7 +1225,7 @@ async function handlePersonal(request, env, url) {
       push = await sendPushToProfile(env, profile, {
         title: "🎱 彩球測試通知",
         body: "手機跳通知已開啟。僅統計，不提供下注建議。",
-        url: "/?tab=notify", tag: "keno-test",
+        url: "/?tab=notify", tag: "keno-test-" + now,
       });
       res = { ok: true };
       profile.deliveries = [{ at: new Date().toISOString(), name: "測試通知",
@@ -1250,6 +1266,7 @@ const GAMES_META = [
 
 
 const SW_JS = `
+// sw-version: 2 (2026-12-24 renotify + subscriptionchange 自動重訂)
 self.addEventListener("install", e => { self.skipWaiting(); });
 self.addEventListener("activate", e => { e.waitUntil(self.clients.claim()); });
 self.addEventListener("push", e => {
@@ -1257,8 +1274,21 @@ self.addEventListener("push", e => {
   try { d = { ...d, ...e.data.json() }; } catch {}
   e.waitUntil(self.registration.showNotification(d.title, {
     body: d.body, icon: "/icon-192.png", badge: "/icon-192.png",
-    tag: d.tag || "keno", data: { url: d.url || "/?tab=notify" },
+    tag: d.tag || "keno", renotify: true, silent: false,
+    data: { url: d.url || "/?tab=notify" },
   }));
+});
+self.addEventListener("pushsubscriptionchange", e => {
+  e.waitUntil((async () => {
+    try {
+      const key = e.oldSubscription?.options?.applicationServerKey;
+      const sub = await self.registration.pushManager.subscribe(
+        { userVisibleOnly: true, applicationServerKey: key });
+      await fetch("/api/me/push", { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscription: sub.toJSON() }) });
+    } catch {}
+  })());
 });
 self.addEventListener("notificationclick", e => {
   e.notification.close();
@@ -2507,12 +2537,34 @@ const isStandalone = () => matchMedia("(display-mode: standalone)").matches ||
   navigator.standalone === true;
 const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
 const isInApp = () => /Line[/]|FBAN|FBAV|Instagram|Telegram|MicroMessenger/i.test(navigator.userAgent);
+const vapidKeyBytes = b64 => Uint8Array.from(atob(b64.replace(/-/g, "+").replace(/_/g, "/") +
+  "=".repeat((4 - b64.length % 4) % 4)), c => c.charCodeAt(0));
 async function refreshPushState() {
   if (!pushState.supported) return;
   pushState.permission = Notification.permission;
   try {
-    const reg = await navigator.serviceWorker.getRegistration("/");
-    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    // 每次開啟都註冊並強制檢查 SW 更新，避免舊 SW 卡住收不到/不顯示
+    const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    reg.update().catch(() => {});
+    let sub = await reg.pushManager.getSubscription();
+    // 訂閱綁的 VAPID 公鑰與伺服器現行不一致時，推播會被拒（403）：自動換訂
+    if (sub) {
+      const { body } = await api("/api/push/vapid-public").catch(() => ({ body: {} }));
+      const cur = sub.options?.applicationServerKey;
+      if (body.publicKey && cur) {
+        const want = vapidKeyBytes(body.publicKey), have = new Uint8Array(cur);
+        if (want.length !== have.length || want.some((b, i) => b !== have[i])) {
+          await sub.unsubscribe().catch(() => {}); sub = null;
+        }
+      }
+    }
+    // 權限已允許但訂閱消失（失效/被系統清掉）：自動重訂，不用使用者再按
+    if (!sub && Notification.permission === "granted") {
+      const { body } = await api("/api/push/vapid-public").catch(() => ({ body: {} }));
+      if (body.publicKey) sub = await reg.pushManager.subscribe(
+        { userVisibleOnly: true, applicationServerKey: vapidKeyBytes(body.publicKey) })
+        .catch(() => null);
+    }
     pushState.subscribed = !!sub;
     // 主畫面 App 與 Safari 是不同身分：這台已有訂閱就綁回目前身分，
     // 避免測試只寫紀錄、推播送到另一個身分。
@@ -2537,15 +2589,24 @@ function pwaGuideHtml() {
 function pushControlHtml() {
   if (!pushState.supported)
     return '<p class="small" style="margin-top:8px;color:var(--alert)">這台裝置/瀏覽器不支援手機跳通知（Web Push）。iPhone 請先用 Safari 加入主畫面，再從主畫面圖示打開這頁開啟。</p>';
-  const label = pushState.subscribed ? "手機跳通知：已開啟（這台裝置）"
-    : pushState.permission === "denied" ? "手機跳通知：被瀏覽器擋下，請到瀏覽器/系統設定允許通知後再開"
+  const label = pushState.subscribed && pushState.permission !== "granted"
+      ? "手機跳通知：訂閱在，但通知權限被關閉，手機不會跳。iPhone：設定 → 通知 → 彩球監測 → 開啟「允許通知」；Android：設定 → 應用程式 → 彩球監測 → 通知 → 開啟。開好回來再送測試。"
+    : pushState.subscribed ? "手機跳通知：已開啟（這台裝置）"
+    : pushState.permission === "denied" ? "手機跳通知：被擋下。iPhone：設定 → 通知 → 彩球監測 → 開啟「允許通知」；Android：設定 → 應用程式 → 彩球監測 → 通知 → 開啟。開好回來按下方開啟。"
     : "手機跳通知：尚未開啟";
+  const lp = profile?.lastPush;
+  const lpHtml = lp ? '<p class="small" style="margin-top:6px">上次推播送出（' +
+    esc(fmtTime(lp.at)) + "）：綁定裝置 " + lp.subs + " 台、推播服務接受 " + lp.sent + " 台" +
+    (lp.devices?.length ? "（" + lp.devices.map(d =>
+      esc(d.kind) + " " + (d.ok ? "成功" : "失敗 " + (d.status || d.error || ""))).join("、") + "）" : "") +
+    (lp.sent > 0 ? "。服務已接受但手機沒跳，多半是通知權限/專注模式擋下，或 App 在前景只進通知中心。" : "") +
+    "</p>" : "";
   return '<div style="margin-top:8px"><p class="small" style="font-weight:700">' + esc(label) + "</p>" +
     '<button type="button" class="btn ' + (pushState.subscribed ? "alt" : "") +
     '" data-act="' + (pushState.subscribed ? "push-off" : "push-on") + '"' +
     (pushState.busy ? " disabled" : "") + ' style="margin-top:6px">' +
     (pushState.busy ? "處理中…" : pushState.subscribed ? "關閉這台的手機跳通知" : "開啟手機跳通知（鎖屏也跳）") +
-    "</button></div>";
+    "</button>" + lpHtml + "</div>";
 }
 async function enablePush() {
   pushState.busy = true; renderNotify();
@@ -3060,7 +3121,13 @@ document.addEventListener("click", async e => {
     if (body.ok) {
       setNotifyMsg(name === "inapp"
         ? (body.push?.sent > 0
-          ? "測試已送到手機通知（請看手機有沒有跳出來），紀錄也已寫入下方並捲到紀錄給你確認。"
+          ? "測試已送出：綁定 " + body.push.subs + " 台、推播服務接受 " + body.push.sent +
+            " 台（" + (body.push.devices || []).map(d => d.kind + " " + d.status).join("、") +
+            "）。請回主畫面或鎖屏看有沒有跳；App 在前景時可能只進通知中心不跳橫幅。若鎖屏也沒跳，查 iPhone 設定 → 通知 → 彩球監測 → 允許通知，並關閉專注模式再測。"
+          : body.push?.subs > 0
+          ? "測試送出失敗：綁定 " + body.push.subs + " 台但推播服務全拒（" +
+            (body.push.devices || []).map(d => d.kind + " " + (d.status || d.error)).join("、") +
+            "）。訂閱可能已失效，請按「關閉這台的手機跳通知」再按「開啟手機跳通知」重新訂閱。"
           : "這次只寫入站內紀錄、沒有送手機推播：目前這個身分沒有綁到推播裝置。請從主畫面圖示打開（不要用 Safari 分頁），確認顯示「手機跳通知：已開啟」再測；若顯示尚未開啟，按開啟並允許通知。")
         : CH_LABEL[name] + " 測試已送出，請確認收到。");
       setNotifyErr(""); flashRecord = name === "inapp";
@@ -3271,6 +3338,24 @@ export default {
       await store(env).put(VAPID_KV_KEY, JSON.stringify(
         { publicKey: body.publicKey, privateJwk: body.privateJwk }));
       return Response.json({ ok: true });
+    }
+    if (url.pathname === "/api/collector/push-diag" && request.method === "POST") {
+      if (!(await collectorAuthorized(request, env)))
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const keys = await getIndex(env, "idx:me", "me:");
+      const profiles = [];
+      for (const key of keys) {
+        const p = await store(env).get(key, "json");
+        if (!p) continue;
+        profiles.push({ createdAt: p.createdAt || null,
+          enabled: !!p.settings?.enabled,
+          inapp: channelEnabled("inapp", p.channels?.inapp || {}),
+          threshold: p.settings?.threshold ?? null,
+          strategyN: p.settings?.strategyN ?? null,
+          pushSubs: (p.pushSubs || []).map(x => ({ kind: pushHostKind(x.endpoint), at: x.at || null })),
+          lastPush: p.lastPush || null, lastTestAt: p.lastTestAt || null });
+      }
+      return Response.json({ ok: true, profiles });
     }
     if (url.pathname === "/api/collector/claim" && request.method === "POST") return handleCollectorClaim(request, env);
     if (url.pathname === "/api/collector/state" && request.method === "POST") {
