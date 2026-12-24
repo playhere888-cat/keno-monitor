@@ -209,3 +209,4 @@ collector 每 2 分鐘推送原本每次 2 write（state+analysis）+2 list（me
 刷到新期停），頁面 hidden 暫停、回前景立即刷；/api/state 快取改 5 秒。
 最新期號時間欄統一轉台北：希臘 epoch ms、斯洛伐克來源 UTC+4（+4h）。
 sweep 108 PASS、test_worker 倒數案例、test_draw_gate 對齊案例全過。
+
