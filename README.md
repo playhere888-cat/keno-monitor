@@ -177,3 +177,12 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
 - 全站 sweep（390＋1280）104 PASS / 0 FAIL：首次免建立、自動儲存收起
   操作列、進階備份、取消後重新開啟、PWA/推播/重整/壞連結；順修憑證
   儲存後操作列不關、取消確認鈕被摺疊藏住兩 bug。test_worker 全過。
+
+## Cloudflare 免費額度（2026-12-24 查證）
+Workers 100,000 requests/日；KV read 100,000/日、write/delete/list 各 1,000/日、
+儲存 1GB；每日 00:00 UTC（台北 08:00）重置，帳號共用（其他 Worker 也算）。
+collector 每 2 分鐘推送原本每次 2 write（state+analysis）+2 list（me:/sub:），
+全天 720 次 = write/list 各 1,440 必爆。2026-12-24 優化：派送名單改索引 key
+（idx:me/idx:sub）不再 list、analysis 每 15 次推送（約 30 分鐘）才附且內容
+未變不重寫、資料未變不寫 state 不重派送。優化後估算 write 約 770–900/日
+（state 720+analysis 48+通知 profile）、list 約 0、read 約 5,000/日。

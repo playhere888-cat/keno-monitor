@@ -362,8 +362,9 @@ export async function encryptPushPayload(subscription, payloadText) {
   header.set(senderPub, 21);
   return new Uint8Array([...header, ...cipher]);
 }
+let vapidCache = null;
 async function vapidJwt(env, endpoint) {
-  const vapid = await env.KV.get(VAPID_KV_KEY, "json");
+  const vapid = vapidCache || (vapidCache = await env.KV.get(VAPID_KV_KEY, "json"));
   if (!vapid?.publicKey || !vapid?.privateJwk) return null;
   const enc = o => b64urlEncode(new TextEncoder().encode(JSON.stringify(o)));
   const unsigned = enc({ typ: "JWT", alg: "ES256" }) + "." + enc({
@@ -413,14 +414,38 @@ export function validPushSubscription(sub) {
   } catch { return false; }
 }
 
+// KV 免費額度：list/write 各 1,000/日（帳號共用）。collector 每 2 分鐘推送若每次
+// list me:/sub:（2×720=1,440/日）必爆 list；改索引 key 維護名單，派送只讀索引。
+// 索引不存在時 list 一次種子化，之後建立/刪除時同步更新索引。
+async function getIndex(env, idxKey, prefix) {
+  const idx = await env.KV.get(idxKey, "json");
+  if (Array.isArray(idx)) return idx;
+  const list = await env.KV.list({ prefix });
+  const keys = list.keys.map(k => k.name);
+  await env.KV.put(idxKey, JSON.stringify(keys));
+  return keys;
+}
+async function indexAdd(env, idxKey, key) {
+  const idx = await env.KV.get(idxKey, "json");
+  if (!Array.isArray(idx) || idx.includes(key)) return; // 未種子化時下次派送 list 會含新 key
+  await env.KV.put(idxKey, JSON.stringify([...idx, key]));
+}
+async function indexRemove(env, idxKey, key) {
+  const idx = await env.KV.get(idxKey, "json");
+  if (!Array.isArray(idx) || !idx.includes(key)) return;
+  await env.KV.put(idxKey, JSON.stringify(idx.filter(k => k !== key)));
+}
+
 // 逐個人訂閱者派送：每管道獨立去重與狀態，失敗不影響他人/他管道。
 // 站內（inapp）寫入個人通知紀錄（deliveries），同空間版「我的通知紀錄」。
 async function dispatchPersonal(env, state) {
   const today = taipeiDate();
   let profiles = 0, notified = 0;
-  const list = await env.KV.list({ prefix: "me:" });
-  for (const k of list.keys) {
-    const profile = await env.KV.get(k.name, "json");
+  const keys = await getIndex(env, "idx:me", "me:");
+  const alive = [];
+  for (const name of keys) {
+    const profile = await env.KV.get(name, "json");
+    if (profile) alive.push(name);
     if (!profile?.settings?.enabled) continue;
     profiles++;
     const count = profile.countDate === today ? (profile.count || 0) : 0;
@@ -473,8 +498,10 @@ async function dispatchPersonal(env, state) {
       })), ...(profile.deliveries || [])].slice(0, 50);
       dirty = true;
     }
-    if (dirty) await env.KV.put(k.name, JSON.stringify(profile));
+    if (dirty) await env.KV.put(name, JSON.stringify(profile));
   }
+  if (alive.length !== keys.length)
+    await env.KV.put("idx:me", JSON.stringify(alive));
   return { profiles, notified };
 }
 
@@ -544,13 +571,29 @@ async function handleCollector(request, env) {
   const prev = await env.KV.get("state", "json");
   const analysis = state.analysis || null;
   delete state.analysis;
+  // 資料沒變（期號與 streak 全同）不寫 KV、不重派送，省 write 額度；
+  // 新期一到 periods 必變，通知即時性不受影響。
+  const fingerprint = st => JSON.stringify([st?.periods, st?.streams, st?.latest]);
+  const unchanged = prev && fingerprint(prev) === fingerprint(state);
+  let analysisHash = prev?.analysisHash || null;
+  if (analysis) {
+    const { computed_at, ...rest } = analysis;
+    analysisHash = await sha256hex(JSON.stringify(rest));
+    if (analysisHash !== prev?.analysisHash)
+      await env.KV.put("analysis", JSON.stringify(analysis));
+  }
+  if (unchanged) {
+    if (analysisHash !== prev.analysisHash) // 只補存 hash，避免下次重寫 analysis
+      await env.KV.put("state", JSON.stringify({ ...prev, analysisHash }));
+    return Response.json({ ok: true, unchanged: true, updated_at: prev.updated_at });
+  }
+  if (analysisHash) state.analysisHash = analysisHash;
   await env.KV.put("state", JSON.stringify(state));
-  if (analysis) await env.KV.put("analysis", JSON.stringify(analysis));
   const today = taipeiDate();
   let notified = 0, subs = 0;
-  const list = await env.KV.list({ prefix: "sub:" });
-  for (const k of list.keys) {
-    const sub = await env.KV.get(k.name, "json");
+  const subKeys = await getIndex(env, "idx:sub", "sub:");
+  for (const name of subKeys) {
+    const sub = await env.KV.get(name, "json");
     if (!sub) continue;
     subs++;
     const sent = new Set(sub.sentKeys || []);
@@ -562,9 +605,10 @@ async function handleCollector(request, env) {
       notified++;
       sub.sentKeys = [...sent, ...hits.map(h => h.key)].slice(-200);
       sub.countDate = today; sub.count = count + hits.length;
-      await env.KV.put(k.name, JSON.stringify(sub));
+      await env.KV.put(name, JSON.stringify(sub));
     } else if (res.status === 403) {
-      await env.KV.delete(k.name);
+      await env.KV.delete(name);
+      await indexRemove(env, "idx:sub", name);
     }
   }
   const personal = await dispatchPersonal(env, state);
@@ -583,17 +627,22 @@ async function handleTelegram(request, env) {
   const cmd = parseCommand(msg.text);
   if (cmd.type === "start") {
     const existing = await env.KV.get(key, "json");
-    if (!existing) await env.KV.put(key, JSON.stringify(
-      { chatId, settings: normalizeSettings({}), sentKeys: [], count: 0, countDate: taipeiDate() }));
+    if (!existing) {
+      await env.KV.put(key, JSON.stringify(
+        { chatId, settings: normalizeSettings({}), sentKeys: [], count: 0, countDate: taipeiDate() }));
+      await indexAdd(env, "idx:sub", key);
+    }
     await tgSend(env, chatId, "訂閱完成。\n" + HELP);
   } else if (cmd.type === "stop") {
     await env.KV.delete(key);
+    await indexRemove(env, "idx:sub", key);
     await tgSend(env, chatId, "已退訂，設定已刪除。");
   } else if (cmd.type === "set") {
     const sub = await env.KV.get(key, "json") ||
       { chatId, settings: normalizeSettings({}), sentKeys: [], count: 0, countDate: taipeiDate() };
     sub.settings = normalizeSettings({ ...sub.settings, ...cmd.patch });
     await env.KV.put(key, JSON.stringify(sub));
+    await indexAdd(env, "idx:sub", key);
     await tgSend(env, chatId, `設定已更新：${JSON.stringify(sub.settings)}`);
   } else if (cmd.type === "status") {
     const sub = await env.KV.get(key, "json");
@@ -777,6 +826,7 @@ async function handlePersonalCreate(request, env) {
                     countDate: taipeiDate(), createdAt: new Date().toISOString() };
   await seedBaseline(env, profile);
   await env.KV.put(key, JSON.stringify(profile));
+  await indexAdd(env, "idx:me", key);
   await env.KV.put(ipKey, String(made + 1), { expirationTtl: 90000 });
   return Response.json({ ok: true, code, profile: publicProfile(profile) });
 }
@@ -803,6 +853,7 @@ async function handlePersonal(request, env, url) {
   }
   if (url.pathname === "/api/me" && request.method === "DELETE") {
     await env.KV.delete(key);
+    await indexRemove(env, "idx:me", key);
     return Response.json({ ok: true, deleted: true });
   }
   if (url.pathname === "/api/me/push" && request.method === "POST") {

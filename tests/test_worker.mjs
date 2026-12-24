@@ -99,11 +99,12 @@ assert.equal(kept.channels.discord.webhook, webhook);   // 空字串保留原值
 
 // ---- 個人 API CRUD + 隔離 + 測試限流（假 KV、stub fetch）----
 const store = new Map();
+const kvOps = { get: 0, put: 0, delete: 0, list: 0 };
 const KV = {
-  async get(k, type) { const v = store.get(k); return v == null ? null : (type === "json" ? JSON.parse(v) : v); },
-  async put(k, v) { store.set(k, v); },
-  async delete(k) { store.delete(k); },
-  async list({ prefix }) { return { keys: [...store.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })) }; },
+  async get(k, type) { kvOps.get++; const v = store.get(k); return v == null ? null : (type === "json" ? JSON.parse(v) : v); },
+  async put(k, v) { kvOps.put++; store.set(k, v); },
+  async delete(k) { kvOps.delete++; store.delete(k); },
+  async list({ prefix }) { kvOps.list++; return { keys: [...store.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })) }; },
 };
 const COLLECTOR = "test-collector-token-" + "a".repeat(20);
 const env = { KV, CLAIM_OPEN: "1", TG_BOT_TOKEN: "111:shared-bot-token-aaaaaaaaaaaaaaaaaaaa" };
@@ -230,6 +231,26 @@ try {
   assert.equal(analysis.analysis.windows[0].label, "半年");
   const liveState = await (await worker.fetch(req("/api/state", "GET"), env)).json();
   assert.equal(liveState.analysis, undefined, "live 不夾帶 analysis");
+  // KV 額度：同狀態重推不寫不 list（索引取代 list、unchanged 跳過）
+  const opsBefore = { ...kvOps };
+  const again = await (await worker.fetch(new Request("https://x/api/collector/state", {
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR,
+      "Content-Type": "application/json" },
+    body: JSON.stringify(gzState),
+  }), env)).json();
+  assert.equal(again.unchanged, true, "同狀態應 unchanged");
+  assert.equal(kvOps.put, opsBefore.put, "unchanged 不得寫 KV");
+  assert.equal(kvOps.list, opsBefore.list, "派送不得再 list（用索引）");
+  // 新期推送：只寫 state（analysis 相同不重寫）、不 list
+  const ops2 = { ...kvOps };
+  const gzState2 = { ...gzState, periods: { oregon: "10" } };
+  await worker.fetch(new Request("https://x/api/collector/state", {
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR,
+      "Content-Type": "application/json" },
+    body: JSON.stringify(gzState2),
+  }), env);
+  assert.equal(kvOps.list, ops2.list, "新期派送不 list");
+  assert.ok(kvOps.put - ops2.put <= 2, "新期寫入應 ≤2（state＋至多一 profile）");
   // 健康檢查端點
   const health = await (await worker.fetch(req("/api/health-check", "GET"), env)).json();
   assert.ok(health.pass >= 5 && health.checks.some(c => c.id === "classify"));
