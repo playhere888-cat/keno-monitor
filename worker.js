@@ -264,12 +264,18 @@ export function evaluatePersonal(settings, state, sentKeys, todayCount) {
   return out;
 }
 
+// 精簡文案（2026-12-24 使用者：刪除多餘的字）：一行看完，警語最短一句。
+export function formatHitLine(h) {
+  const meta = h.period ? `（期別${h.period}）` : "";
+  if (h.strategy)
+    return `🎱 ${h.name}｜連${h.last} ${h.length}期・策略第${h.hand}/${h.cap}手，反邊${h.direction}${meta}`;
+  if (h.mode === "連續交替")
+    return `🎱 ${h.name}｜交替 ${h.length}期，最新${h.last}${meta}`;
+  return `🎱 ${h.name}｜連${h.last} ${h.length}期${meta}`;
+}
+
 export function formatHits(hits) {
-  const lines = hits.map(h => h.strategy
-    ? `📊 策略訊號（模擬）：${h.name} 連${h.last} ${h.length} 期，${h.hand === 1 ? "進場" : `追打第 ${h.hand}/${h.cap} 手`}押${h.direction}，僅模擬不下注`
-    : `${h.name}：${h.mode} ${h.length} 期（最新 ${h.last}）`);
-  return "🎱 彩球 streak 通知\n" + lines.join("\n") +
-    "\n18+ 統計娛樂，無正期望規律，不提供下注建議。";
+  return hits.map(formatHitLine).join("\n") + "\n僅統計，不提供下注建議。";
 }
 
 const VALIDATORS = {
@@ -549,8 +555,8 @@ async function dispatchProfile(env, key, state, today) {
   const send = async (name, cfg, hits, id) => {
     if (name === "inapp") {
       const push = await sendPushToProfile(env, profile, {
-        title: "🎱 彩球監測通知",
-        body: hits.map(h => `${h.name}：${h.mode} ${h.length} 期（最新 ${h.last}）`).join("\n"),
+        title: "🎱 彩球通知",
+        body: hits.map(formatHitLine).join("\n"),
         url: "/?tab=notify", tag: "keno-" + hits[0].key,
       });
       return { ok: true, retry: push.retry, result: push.sent ? "sent" : "recorded" };
@@ -1044,8 +1050,8 @@ async function handlePersonal(request, env, url) {
     let res, push = null;
     if (name === "inapp") {
       push = await sendPushToProfile(env, profile, {
-        title: "🎱 彩球監測測試通知",
-        body: "手機跳通知已開啟。18+ 統計娛樂，無正期望規律。",
+        title: "🎱 彩球測試通知",
+        body: "手機跳通知已開啟。僅統計，不提供下注建議。",
         url: "/?tab=notify", tag: "keno-test",
       });
       res = { ok: true };
@@ -1055,7 +1061,7 @@ async function handlePersonal(request, env, url) {
         ...(profile.deliveries || [])].slice(0, 50);
     } else {
       res = await SENDERS[name](env, cfg,
-        "🎱 彩球監測測試通知：你的管道已串接。18+ 統計娛樂，無正期望規律。");
+        "🎱 彩球測試通知：管道已串接。僅統計，不提供下注建議。");
     }
     cfg.status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"),
                    at: new Date().toISOString(), test: true };

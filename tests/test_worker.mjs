@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import worker, { normalizeSettings, evaluateSubscriber, parseCommand,
   normalizePersonal, evaluatePersonal, mergeChannels, publicProfile,
-  channelConfigured, decodeEpisodes, simulateEpisodes,
+  channelConfigured, decodeEpisodes, simulateEpisodes, formatHits, formatHitLine,
   encryptPushPayload, b64urlEncode, b64urlDecode } from "../worker.js";
 import { gzipSync } from "node:zlib";
 
@@ -566,3 +566,19 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
   } finally { globalThis.fetch = realFetch; AbortSignal.timeout = realTimeout; }
   console.log("DISPATCH TESTS PASS");
 }
+
+// 精簡通知文案（2026-12-24）：一行看完、警語最短一句、無長串/來源/空間字樣
+const fh = formatHits([
+  { name: "Oregon Keno 總和大小", mode: "策略訊號", strategy: true, length: 9,
+    last: "小", hand: 3, cap: 6, direction: "大", period: "3771985" },
+  { name: "Oregon Keno BullsEye單雙", mode: "連續交替", length: 7, last: "雙", period: "3771985" },
+]);
+assert.equal(fh.split("\n")[0],
+  "🎱 Oregon Keno 總和大小｜連小 9期・策略第3/6手，反邊大（期別3771985）");
+assert.equal(fh.split("\n")[1],
+  "🎱 Oregon Keno BullsEye單雙｜交替 7期，最新雙（期別3771985）");
+assert.equal(fh.split("\n")[2], "僅統計，不提供下注建議。");
+assert.ok(!/最近值|monitor\.py|空間|streak 通知/.test(fh));
+assert.ok(formatHitLine({ name: "希臘基諾彩 總和大小", mode: "連續一樣",
+  length: 7, last: "大", period: "1" }).length <= 60);
+console.log("formatHits concise PASS");
