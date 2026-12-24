@@ -357,6 +357,20 @@ def main():
                 meta_file.write_text(json.dumps(meta))
             except Exception:
                 pass
+            # 手機推播補送逾期失敗：自動記錄並回報彩球聊天室（chat-only outbox，去重）
+            try:
+                expired = int(json.loads(body_text).get("personal", {}).get("expired") or 0)
+                if expired > 0:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+                    import notify_outbox
+                    day = time.strftime("%Y%m%d", time.localtime(now_ts + 8 * 3600))
+                    notify_outbox.add("keno", [{
+                        "key": f"keno|incident|push-expired|{day}|{int(now_ts//3600)}",
+                        "stream": "incident", "mode": "漏發紀錄", "period": day,
+                        "channels": ["chat"],
+                        "text": f"⚠️ 漏發紀錄：手機推播補送逾期失敗 {expired} 筆（根源：管道暫時失敗逾60分鐘），已記錄"}])
+            except Exception:
+                pass
             report({"public_push": "ok", "bytes": len(payload),
                     "unchanged": unchanged, "analysis": include_analysis,
                     "body": body_text[:200]})

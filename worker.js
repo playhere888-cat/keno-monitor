@@ -648,13 +648,13 @@ async function dispatchProfile(env, key, state, today) {
       live.channels[name].status = { ok: false, error: "retry_expired", at };
   }
   await store(env).put(key, JSON.stringify(live));
-  return { active: true, notified: jobs.some(j => j.res.ok),
+  return { active: true, notified: jobs.some(j => j.res.ok), expired: expiredNames.length,
            retryPending: Object.keys(live.retry || {}).length };
 }
 // 訂閱者每 5 人一批同時派送（Workers 同時對外連線上限 6 條，全部一起開會排隊拖到逾時）。
 async function dispatchPersonal(env, state) {
   const today = taipeiDate(), alive = [];
-  let profiles = 0, notified = 0;
+  let profiles = 0, notified = 0, expired = 0;
   const keys = await getIndex(env, "idx:me", "me:");
   for (let i = 0; i < keys.length; i += 5) {
     const batch = keys.slice(i, i + 5);
@@ -664,11 +664,12 @@ async function dispatchPersonal(env, state) {
       if (!r.gone) alive.push(batch[j]);
       if (r.active) profiles++;
       if (r.notified) notified++;
+      expired += r.expired || 0;
     });
   }
   if (alive.length !== keys.length)
     await store(env).put("idx:me", JSON.stringify(alive));
-  return { profiles, notified };
+  return { profiles, notified, expired };
 }
 
 
