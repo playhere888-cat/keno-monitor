@@ -1150,7 +1150,7 @@ h2.big{margin-top:32px;font-size:18px;font-weight:900}
 .center{text-align:center;padding:64px 0;color:var(--dim)}
 </style></head><body><main>
 <div class="head">
-<p id="head-sub">16 種大小單雙 · 通知門檻每人可在通知設定自訂 · 後台每 2 分鐘刷新（即時監控頁每 60 秒）· 時間皆台北時間</p>
+<p id="head-sub">16 種大小單雙 · 通知門檻每人可在通知設定自訂 · 後台開獎後即時刷新（本頁平常 60 秒、開獎時 5 秒）· 時間皆台北時間</p>
 <div class="right"><span class="status" id="head-status" role="status"></span>
 <button type="button" class="btn" id="btn-refresh">立即刷新</button></div>
 </div>
@@ -1404,7 +1404,19 @@ function latestOf(gid) {
   const l = (S?.latest || {})[gid];
   if (!l) return null;
   const numbers = l.numbers || [];
-  return { period: l.period, time: /^\d{1,2}:\d{2}$/.test(l.time || "") ? l.time : "",
+  // 時間欄統一轉台北 HH:MM：希臘 epoch ms；斯洛伐克來源 UTC+4（台北 +4h）；
+  // Oregon/台灣來源即台北；加拿大無時間欄。
+  let time = "";
+  const raw = String(l.time || "");
+  if (/^\\d{12,}$/.test(raw)) {
+    time = new Date(Number(raw)).toLocaleTimeString("zh-TW",
+      { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false });
+  } else if (/^\\d{1,2}:\\d{2}$/.test(raw)) {
+    const parts = raw.split(":").map(Number);
+    const adj = gid === "slovakia" ? (parts[0] + 4) % 24 : parts[0];
+    time = String(adj).padStart(2, "0") + ":" + String(parts[1]).padStart(2, "0");
+  }
+  return { period: l.period, time,
            numbers, sum: numbers.reduce((a, b) => a + b, 0), superNum: l.super ?? null };
 }
 function sumLabels(sum) {
@@ -1461,7 +1473,7 @@ function renderLive() {
     kpi("目前最長 streak", top ? top.best + " 期" : "—",
         top ? top.name + " " + (top.same >= top.alt ? "連續" + (top.last || "和") : "連續交替")
             : "目前沒有設為顯示的種別") +
-    kpi("資料更新", S.updated_at ? fmtTime(S.updated_at) : "—", "本頁每 60 秒自動刷新開獎") +
+    kpi("資料更新", S.updated_at ? fmtTime(S.updated_at) : "—", "開獎後即時刷新 · 平常 60 秒") +
     "</div>";
   // 策略訊號卡
   const stratN = cfg.strategyN, variantLabel =
@@ -2647,7 +2659,7 @@ async function load(manual) {
       ? "更新於 " + fmtTime(S.updated_at) + "（台北）" + (stale ? " · 資料可能中斷" : "")
       : "尚無資料（推送未接通）";
     $("head-sub").textContent = "16 種大小單雙 · 通知門檻每人可在通知設定自訂（目前連 " +
-      mySettings().threshold + " 期）· 後台每 2 分鐘刷新（即時監控頁每 60 秒）· 時間皆台北時間";
+      mySettings().threshold + " 期）· 後台開獎後即時刷新（本頁平常 60 秒、開獎時 5 秒）· 時間皆台北時間";
     renderLive();
     if (tab === "stats") renderStats();
   } catch (e) {
@@ -2817,6 +2829,33 @@ document.addEventListener("submit", e => {
   }
   renderAnalysis();
 });
+// ---- 倒數刷新：平常 60 秒；接近開獎邊界改 5 秒短刷，刷到新期停；
+// 頁面沒在看（hidden）暫停，回到前景立即刷一次。 ----
+let refreshTimer = null, burstLeft = 0, burstPeriods = "";
+function periodsKey() { return JSON.stringify(S?.periods || {}); }
+function nextDrawInSec() {
+  if (!S || !Object.keys(S.streams || {}).length) return 60;
+  // 加拿大來源無時間欄、倒數為估算，不驅動短刷（搭其他彩種邊界刷新）
+  return Math.min(...GAMES.filter(g => g.id !== "canada_w").map(g => countdownSec(g)));
+}
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  if (document.hidden) return;
+  const inSec = nextDrawInSec();
+  let delay;
+  if (burstLeft > 0) delay = 5000;
+  else if (inSec <= 65) { delay = Math.max(1000, (inSec + 4) * 1000); burstLeft = 6; burstPeriods = periodsKey(); }
+  else delay = 60000;
+  refreshTimer = setTimeout(async () => {
+    if (document.hidden) return;
+    if (tab === "live") await load(false);
+    if (burstLeft > 0) {
+      burstLeft--;
+      if (periodsKey() !== burstPeriods) burstLeft = 0;  // 刷到新期停短刷
+    }
+    scheduleRefresh();
+  }, delay);
+}
 (async () => {
   if (!(await loadMe()) && urlCode && storedCode && urlCode !== storedCode) {
     code = storedCode;
@@ -2829,7 +2868,10 @@ document.addEventListener("submit", e => {
   await load(false);
   const qt = new URLSearchParams(location.search).get("tab");
   if (["stats", "analysis", "notify", "health", "me"].includes(qt)) show(qt === "me" ? "notify" : qt);
-  setInterval(() => { if (tab === "live") load(false); }, 60000);
+  scheduleRefresh();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && tab === "live") { load(false); scheduleRefresh(); }
+  });
 })();
 </script></body></html>`;
 
@@ -2841,7 +2883,7 @@ export default {
     if (url.pathname === "/api/state" && request.method === "GET") {
       const state = await store(env).get("state", "json") || { streams: {}, periods: {} };
       return Response.json({ ...state, bot_username: env.TG_BOT_USERNAME || null },
-        { headers: { "Cache-Control": "public, max-age=30" } });
+        { headers: { "Cache-Control": "public, max-age=5" } });
     }
     if (url.pathname === "/api/analysis" && request.method === "GET") {
       const analysis = await store(env).get("analysis", "json");

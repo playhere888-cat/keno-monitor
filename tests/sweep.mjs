@@ -204,6 +204,16 @@ for (const width of WIDTHS) {
   await checkPage(page, width, "即時監控");
   await clickText(page, "立即刷新");
   ok((await page.locator("#head-status").innerText()).includes("更新於"), `[${width}] 立即刷新`);
+  const cd = await page.evaluate(() => ({
+    n: document.querySelectorAll("[data-countdown]").length,
+    fmt: [...document.querySelectorAll("[data-countdown]")]
+      .every(e => /^\d{2}:\d{2}$/.test(e.textContent.trim())),
+    sub: document.querySelector("#head-sub")?.textContent || "",
+    liveText: document.querySelector("#view-live")?.innerText || "",
+  }));
+  ok(cd.n === 5 && cd.fmt, `[${width}] 5 遊戲開獎倒數顯示`, String(cd.n));
+  ok(cd.sub.includes("開獎後即時刷新") && cd.liveText.includes("下期開獎倒數"),
+     `[${width}] 倒數刷新文案`);
   // 監測卡 + 篩選
   await page.locator("#monitor-details > summary").click(); await page.waitForTimeout(150);
   ok((await page.locator("#monitor-body").innerText()).includes("判定與來源"),

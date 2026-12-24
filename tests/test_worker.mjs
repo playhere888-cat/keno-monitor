@@ -383,3 +383,19 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
   assert.deepEqual(names, ["me:new"], "list 合併且排除墓碑");
   console.log("D1 STORE TESTS PASS");
 }
+
+// ---- 倒數刷新 + 時間欄轉台北（2026-12-24 即時性）----
+{
+  const page = await (await worker.fetch(req("/"), env)).text();
+  assert.ok(page.includes("function scheduleRefresh()"), "倒數刷新排程存在");
+  assert.ok(page.includes("burstLeft = 6"), "開獎邊界 5 秒短刷上限");
+  assert.ok(page.includes('periodsKey() !== burstPeriods'), "刷到新期停短刷");
+  assert.ok(page.includes("visibilitychange"), "hidden 暫停/回前景刷新");
+  assert.ok(page.includes('g.id !== "canada_w"'), "加拿大估算倒數不驅動短刷");
+  assert.ok(page.includes("parts[0] + 4"), "斯洛伐克時間 +4h 轉台北");
+  assert.ok(page.includes("開獎後即時刷新"), "頁首文案更新");
+  const stRes = await worker.fetch(req("/api/state"), env);
+  assert.equal(stRes.headers.get("Cache-Control"), "public, max-age=5",
+    "state 快取 5 秒配合短刷");
+  console.log("COUNTDOWN REFRESH TESTS PASS");
+}

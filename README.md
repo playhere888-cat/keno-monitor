@@ -197,3 +197,15 @@ collector 每 2 分鐘推送原本每次 2 write（state+analysis）+2 list（me
    key-value 格式，D1 讀不到回退 KV 並回填、delete 墓碑防復活，舊訂閱者
    設定/推播/VAPID 零遺失遷移。D1 免費寫入 100,000/日（KV write 1,000/日的
    100 倍）；遷移後 KV 只剩回退讀取，write 約 0。/health 回 storage 欄位查證。
+
+### 即時性：開獎時刻對齊抓取＋頁面倒數刷新（2026-12-24 使用者同意）
+後台 hook keno-streak-gate 改 15 秒 poll，`draw_gate.py`（本機，不在 repo）
+依各彩種開獎邊界決定抓取：斯洛伐克 2 分鐘（偶數分鐘）、Oregon 4 分鐘
+（分鐘%4=0）、台灣/希臘 5 分鐘（分鐘%5=0），邊界後 10 秒抓（等來源公布），
+沒進新期每 15 秒 retry 上限 3 次（停開/故障 >30 分鐘不排 retry），
+100 秒保底、15 分鐘心跳；加拿大來源無時間欄搭其他彩種抓取。
+有變才推、D1 額度優勢不變；延遲量測記在 .draw_gate_state.json log。
+網頁版平常 60 秒刷新，接近任一彩種開獎倒數歸零時 5 秒短刷（上限 6 次，
+刷到新期停），頁面 hidden 暫停、回前景立即刷；/api/state 快取改 5 秒。
+最新期號時間欄統一轉台北：希臘 epoch ms、斯洛伐克來源 UTC+4（+4h）。
+sweep 108 PASS、test_worker 倒數案例、test_draw_gate 對齊案例全過。
