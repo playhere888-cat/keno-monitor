@@ -201,6 +201,19 @@ for (const width of WIDTHS) {
   R.metrics["load_ms_" + width] = Date.now() - t0;
   ok(await page.locator("#view-live").innerText().then(t => t.includes("5 遊戲最新期號")),
      `[${width}] 即時監控渲染`);
+  // 16 種目前 streak 在最上面（使用者 2026-12-24）：位置在 KPI/策略訊號/5 遊戲期號之前
+  const rankPos = await page.evaluate(() => {
+    const top = el => el ? el.getBoundingClientRect().top + window.scrollY : null;
+    const cards = [...document.querySelectorAll("#view-live .card")];
+    const byTitle = t => cards.find(c => c.querySelector("h2")?.textContent.includes(t));
+    return { rank: top(document.querySelector("#streak-rank")),
+      kpis: top(document.querySelector("#view-live .kpis")),
+      sig: top(byTitle("策略訊號")), games: top(byTitle("5 遊戲最新期號")),
+      first: document.querySelector("#view-live")?.firstElementChild?.id || "" };
+  });
+  ok(rankPos.first === "streak-rank" && rankPos.rank < rankPos.kpis &&
+     rankPos.rank < rankPos.sig && rankPos.rank < rankPos.games,
+     `[${width}] 16 種目前 streak 在最上面`, JSON.stringify(rankPos));
   await checkPage(page, width, "即時監控");
   await clickText(page, "立即刷新");
   ok((await page.locator("#head-status").innerText()).includes("更新於"), `[${width}] 立即刷新`);

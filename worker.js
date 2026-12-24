@@ -1463,7 +1463,7 @@ function renderLive() {
   const alerting = ranked.filter(s => s.alert);
   const near = displayed.filter(s => !s.alert && notifyEnabled(s.id) && s.best >= NEAR);
   const top = displayed[0];
-  let h = '<div class="kpis">' +
+  const kpiHtml = '<div class="kpis">' +
     kpi("通知中（連" + TH + "+）", alerting.length + " 種",
         alerting.length ? alerting.map(s => s.name + " " + s.length + "期").join("、") : "目前沒有",
         alerting.length ? "var(--alert)" : null) +
@@ -1496,7 +1496,7 @@ function renderLive() {
           : sig.hand === 1 ? "進場押" + sig.direction
           : "追打第 " + sig.hand + "/" + sig.cap + " 手押" + sig.direction) + "</span></li>";
     }).join("") + "</ul>";
-  h += card("策略訊號", "連 " + stratN + " 期押反邊進場 · " + variantLabel, sigBody);
+  const sigCard = card("策略訊號", "連 " + stratN + " 期押反邊進場 · " + variantLabel, sigBody);
   // 5 遊戲最新期號
   const gamesBody = '<ul class="rows">' + GAMES.map(g => {
     const l = latestOf(g.id), err = (S.errors || {})[g.id];
@@ -1522,7 +1522,7 @@ function renderLive() {
       (err ? '<p class="small" style="color:var(--alert);margin:4px 0 0">這次抓取失敗（' + esc(err) + "），顯示上次資料</p>" : "") +
       "</li>";
   }).join("") + '</ul><button type="button" class="btn" data-act="refresh" style="margin-top:12px">即時刷新</button>';
-  h += card("5 遊戲最新期號", null, gamesBody);
+  const gamesCard = card("5 遊戲最新期號", null, gamesBody);
   // streak 排行
   let rankBody;
   if (!displayed.length)
@@ -1547,8 +1547,10 @@ function renderLive() {
         (s.alert ? ";color:var(--alert)" : warn ? ";color:var(--odd)" : "") + '">' + s.best +
         '<span style="font-size:14px;font-weight:400;color:var(--dim)">/' + TH + "</span></span></li>";
     }).join("") + "</ul>";
-  h += card(displayed.length + " 種目前 streak",
-            "依最長排序 · 紅色通知中 · 橘色接近警示 · 只通知/都不不顯示", rankBody);
+  const rankCard = card(displayed.length + " 種目前 streak",
+            "依最長排序 · 紅色通知中 · 橘色接近警示 · 只通知/都不不顯示", rankBody, "streak-rank");
+  // 16 種目前 streak 移到最上面（使用者 2026-12-24 定版）：第一眼看到，KPI/策略/期號在後。
+  let h = rankCard + kpiHtml + sigCard + gamesCard;
   // 監測卡摺疊
   h += '<details style="margin-top:16px" id="monitor-details"><summary class="card" style="margin-top:0;font-size:16px">監測卡' +
     '<span style="margin-left:8px;font-size:14px;font-weight:400;color:var(--dim)">16 種卡片、通知紀錄、判定與來源（點開展開）</span></summary>' +
