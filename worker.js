@@ -216,6 +216,7 @@ export function normalizePersonal(s = {}) {
     strategyN: Math.min(9, Math.max(3, sn)),
     strategyVariant: STRATEGY_VARIANTS.some(([id]) => id === s.strategyVariant)
       ? s.strategyVariant : "mart6",
+    lineBackup: s.lineBackup === true, // LINE 只當手機推播的備援，省免費則數
   };
 }
 
@@ -354,35 +355,62 @@ function taipeiDate(d = new Date()) {
 }
 
 // ---- 各管道發送（固定官方端點，webhook 主機已驗證） ----
-async function sendDiscord(cfg, text) {
-  const r = await fetch(cfg.webhook, { method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content: text }) });
-  return { ok: r.ok, status: r.status, error: r.ok ? null : `discord_http_${r.status}` };
+// 每個請求都有逾時，單一管道卡住不拖累其他管道。retry=true 表示暫時性失敗、值得補送；
+// 憑證錯誤等 4xx 重送也沒用，不補送。
+const SEND_TIMEOUT_MS = 8000;
+const sleep = ms => new Promise(res => setTimeout(res, ms));
+async function sendRequest(tag, url, init = {}, timeout = SEND_TIMEOUT_MS) {
+  try {
+    const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeout) });
+    const text = await r.text().catch(() => "");
+    let body = {};
+    try { body = JSON.parse(text) || {}; } catch {}
+    const after = Number(r.headers.get("Retry-After") ?? body.retry_after ?? body.parameters?.retry_after);
+    return { ok: r.ok, status: r.status, text, body, error: r.ok ? null : `${tag}_http_${r.status}`,
+             retry: r.status === 429 || r.status >= 500, waitMs: after > 0 ? after * 1000 : 500 };
+  } catch (e) {
+    const timedOut = e?.name === "TimeoutError";
+    return { ok: false, status: 0, text: "", body: {}, retry: true, timedOut, waitMs: 500,
+             error: `${tag}_${timedOut ? "timeout" : "network"}` };
+  }
 }
-async function sendLine(cfg, text) {
-  const r = await fetch("https://api.line.me/v2/bot/message/push", { method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.token}` },
-    body: JSON.stringify({ to: cfg.userId, messages: [{ type: "text", text }] }) });
-  return { ok: r.ok, status: r.status, error: r.ok ? null : `line_http_${r.status}` };
+// 暫時性失敗馬上補送一次；要等太久或已逾時就留到下次推送再補。
+async function withRetry(send) {
+  const started = Date.now();
+  const res = await send();
+  if (res.ok || !res.retry || res.timedOut || res.waitMs > 3000 || Date.now() - started > 4000) return res;
+  await sleep(res.waitMs);
+  return send();
+}
+const jsonPost = (body, headers = {}) => ({ method: "POST",
+  headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+const sendDiscord = (cfg, text) => sendRequest("discord", cfg.webhook, jsonPost({ content: text }));
+// X-Line-Retry-Key：同一則重送時 LINE 只會收一次（409 = 先前已收下），不重複扣則數
+async function sendLine(cfg, text, id = crypto.randomUUID()) {
+  const res = await sendRequest("line", "https://api.line.me/v2/bot/message/push",
+    jsonPost({ to: cfg.userId, messages: [{ type: "text", text }] },
+      { Authorization: `Bearer ${cfg.token}`, "X-Line-Retry-Key": id }));
+  if (res.status === 409) return { ...res, ok: true, error: null, retry: false };
+  if (res.status === 429 && /monthly limit/i.test(res.body.message || ""))
+    return { ...res, error: "line_monthly_limit", retry: false };
+  return res;
 }
 async function sendTelegramCfg(env, cfg, text) {
   const token = cfg.botToken || env.TG_BOT_TOKEN;
   if (!token) return { ok: false, error: "bot_not_configured" };
-  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, { method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: cfg.chatId, text }) });
-  const body = await r.json().catch(() => ({}));
-  return { ok: r.ok && body.ok === true, status: r.status, error: body.description || null };
+  const res = await sendRequest("telegram", `https://api.telegram.org/bot${token}/sendMessage`,
+    jsonPost({ chat_id: cfg.chatId, text }));
+  const ok = res.ok && res.body.ok === true;
+  return { ...res, ok, error: ok ? null : res.body.description || res.error };
 }
+// CallMeBot 回應慢且無法去重：等久一點，逾時不補送以免重複
 async function sendWhatsapp(cfg, text) {
   const q = new URLSearchParams({ phone: cfg.phone, text, apikey: cfg.apikey });
-  const r = await fetch(`https://api.callmebot.com/whatsapp.php?${q}`);
-  const body = await r.text().catch(() => "");
-  const ok = r.ok && !(/error/i.test(body) && !/queued/i.test(body));
-  return { ok, status: r.status, error: ok ? null : "callmebot_failed" };
+  const res = await sendRequest("callmebot", `https://api.callmebot.com/whatsapp.php?${q}`, {}, 12000);
+  const ok = res.ok && !(/error/i.test(res.text) && !/queued/i.test(res.text));
+  return { ...res, ok, error: ok ? null : "callmebot_failed", retry: res.retry && !res.timedOut };
 }
-const SENDERS = { discord: (env, c, t) => sendDiscord(c, t), line: (env, c, t) => sendLine(c, t),
+const SENDERS = { discord: (env, c, t) => sendDiscord(c, t), line: (env, c, t, id) => sendLine(c, t, id),
                   telegram: sendTelegramCfg, whatsapp: (env, c, t) => sendWhatsapp(c, t) };
 
 async function tgSend(env, chatId, text) {
@@ -454,28 +482,23 @@ export async function sendWebPush(env, subscription, payload) {
   const v = await vapidJwt(env, subscription.endpoint);
   if (!v) return { ok: false, status: 0, error: "vapid_not_configured" };
   const body = await encryptPushPayload(subscription, JSON.stringify(payload));
-  const r = await fetch(subscription.endpoint, { method: "POST", body,
+  const res = await sendRequest("push", subscription.endpoint, { method: "POST", body,
     headers: { "Authorization": `vapid t=${v.jwt}, k=${v.publicKey}`,
       "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream",
       "TTL": "3600", "Urgency": "high" } });
-  return { ok: r.status === 201 || r.ok, status: r.status,
-           gone: r.status === 404 || r.status === 410,
-           error: r.ok ? null : "push_http_" + r.status };
+  return { ...res, gone: res.status === 404 || res.status === 410 };
 }
-// 對個人訂閱的所有裝置發 Web Push；失效訂閱（404/410）自動清理。
+// 對個人訂閱的所有裝置同時發 Web Push；失效訂閱（404/410）自動清理。
+// retry：沒有任何裝置送達、且有裝置是暫時性失敗。
 export async function sendPushToProfile(env, profile, payload) {
   const subs = Array.isArray(profile.pushSubs) ? profile.pushSubs : [];
-  let sent = 0, failed = 0; const keep = [];
-  for (const sub of subs) {
-    let res;
-    try { res = await sendWebPush(env, sub, payload); }
-    catch (e) { res = { ok: false, error: String(e).slice(0, 80) }; }
-    if (res.ok) { sent++; keep.push(sub); }
-    else if (res.gone) { failed++; /* 清理失效訂閱 */ }
-    else { failed++; keep.push(sub); }
-  }
-  profile.pushSubs = keep;
-  return { sent, failed, subs: subs.length, removed: subs.length - keep.length };
+  const results = await Promise.all(subs.map(sub => withRetry(() => sendWebPush(env, sub, payload))
+    .catch(e => ({ ok: false, error: String(e).slice(0, 80) }))));
+  profile.pushSubs = subs.filter((_, i) => !results[i].gone);
+  const sent = results.filter(r => r.ok).length;
+  return { sent, failed: subs.length - sent, subs: subs.length,
+           removed: subs.length - profile.pushSubs.length,
+           retry: !sent && results.some(r => r.retry) };
 }
 export function validPushSubscription(sub) {
   try {
@@ -508,68 +531,108 @@ async function indexRemove(env, idxKey, key) {
   await store(env).put(idxKey, JSON.stringify(idx.filter(k => k !== key)));
 }
 
-// 逐個人訂閱者派送：每管道獨立去重與狀態，失敗不影響他人/他管道。
-// 站內（inapp）寫入個人通知紀錄（deliveries），同空間版「我的通知紀錄」。
+// 對單一訂閱者派送：所有管道同時送，互不等待。
+// 去重：新命中靠 sentKeys；某管道暫時失敗時把該管道的 key 記進 profile.retry，下次推送
+// 只補送那個管道，且只補「目前仍成立」的命中（key 含期號，連續中斷或進下一期就放棄）。
+// 舊資料沒有 retry 欄位，所以上線當下不會重送歷史通知。
+async function dispatchProfile(env, key, state, today) {
+  const profile = await store(env).get(key, "json");
+  if (!profile) return { gone: true };
+  if (!profile.settings?.enabled) return {};
+  const count = profile.countDate === today ? (profile.count || 0) : 0;
+  const fresh = evaluatePersonal(profile.settings, state, new Set(profile.sentKeys || []), count);
+  const retry = profile.retry || {}, hadRetry = Object.keys(retry).length > 0;
+  if (!fresh.length && !hadRetry) return { active: true };
+  const current = new Map(hadRetry ? evaluatePersonal({ ...profile.settings, dailyCap: 200 },
+    state, new Set(), 0).map(h => [h.key, h]) : []);
+
+  const send = async (name, cfg, hits, id) => {
+    if (name === "inapp") {
+      const push = await sendPushToProfile(env, profile, {
+        title: "🎱 彩球監測通知",
+        body: hits.map(h => `${h.name}：${h.mode} ${h.length} 期（最新 ${h.last}）`).join("\n"),
+        url: "/?tab=notify", tag: "keno-" + hits[0].key,
+      });
+      return { ok: true, retry: push.retry, result: push.sent ? "sent" : "recorded" };
+    }
+    const res = await withRetry(() => SENDERS[name](env, cfg, formatHits(hits), id))
+      .catch(e => ({ ok: false, error: String(e).slice(0, 120) }));
+    return { ...res, result: res.ok ? "sent" : "failed" };
+  };
+  const jobs = [], subsBefore = profile.pushSubs || [];
+  let phone = null; // 這批新命中的手機推播結果
+  for (const name of CHANNELS) { // inapp 排第一，LINE 備援才等得到它
+    const cfg = profile.channels?.[name] || {};
+    if (!channelEnabled(name, cfg) || !channelConfigured(name, cfg)) continue;
+    const again = (retry[name]?.keys || []).map(k => current.get(k)).filter(Boolean);
+    const sentCh = new Set(profile.sentByChannel?.[name] || []);
+    const pending = fresh.filter(h => !sentCh.has(h.key));
+    if (again.length) {
+      const id = again.length === retry[name].keys.length ? retry[name].id : crypto.randomUUID();
+      jobs.push({ name, hits: again, id, again: true, res: send(name, cfg, again, id) });
+    }
+    if (!pending.length) continue;
+    const id = crypto.randomUUID();
+    let res;
+    if (name === "line" && profile.settings.lineBackup && phone)
+      res = phone.then(p => p.result === "sent" ? { ok: true, result: "saved" } : send(name, cfg, pending, id));
+    else res = send(name, cfg, pending, id);
+    if (name === "inapp") phone = res;
+    jobs.push({ name, hits: pending, id, res });
+  }
+  if (!jobs.length && !hadRetry) return { active: true };
+  for (const job of jobs) job.res = await job.res;
+
+  // 送出期間使用者可能改了設定或取消訂閱：重讀後只併入派送欄位，不覆蓋設定、不復活已刪除
+  const live = await store(env).get(key, "json");
+  if (!live) return { gone: true };
+  const at = new Date().toISOString(), firsts = jobs.filter(j => !j.again);
+  const removed = new Set(subsBefore.filter(x => !profile.pushSubs.includes(x)).map(x => x.endpoint));
+  if (removed.size) live.pushSubs = (live.pushSubs || []).filter(x => !removed.has(x.endpoint));
+  live.sentByChannel = live.sentByChannel || {};
+  live.deliveries = live.deliveries || [];
+  delete live.retry;
+  for (const { name, hits, id, again, res } of jobs) {
+    const keys = hits.map(h => h.key);
+    if (res.ok) live.sentByChannel[name] =
+      [...new Set([...(live.sentByChannel[name] || []), ...keys])].slice(-300);
+    if (res.retry && (name === "inapp" || !res.ok)) {
+      live.retry = live.retry || {};
+      const other = live.retry[name];
+      live.retry[name] = other ? { id: crypto.randomUUID(), keys: [...other.keys, ...keys] } : { id, keys };
+    }
+    if (name !== "inapp" && res.result !== "saved" && live.channels?.[name])
+      live.channels[name].status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"), at };
+    if (again) for (const d of live.deliveries) // 補送成功：更新原本那筆紀錄
+      if (hits.some(h => h.name === d.name && h.mode === d.mode && h.period === d.period))
+        d.results = { ...d.results, [name]: res.result };
+  }
+  if (firsts.length) {
+    live.sentKeys = [...new Set([...(live.sentKeys || []), ...fresh.map(h => h.key)])].slice(-300);
+    const results = Object.fromEntries(firsts.map(j => [j.name, j.res.result]));
+    live.deliveries = [...fresh.map(h => ({
+      at, name: h.name, mode: h.mode, length: h.length, last: h.last,
+      period: h.period, strategy: !!h.strategy, results,
+    })), ...live.deliveries].slice(0, 50);
+    if (firsts.some(j => j.res.ok)) { live.countDate = today; live.count = count + fresh.length; }
+  }
+  await store(env).put(key, JSON.stringify(live));
+  return { active: true, notified: jobs.some(j => j.res.ok) };
+}
+// 訂閱者每 5 人一批同時派送（Workers 同時對外連線上限 6 條，全部一起開會排隊拖到逾時）。
 async function dispatchPersonal(env, state) {
-  const today = taipeiDate();
+  const today = taipeiDate(), alive = [];
   let profiles = 0, notified = 0;
   const keys = await getIndex(env, "idx:me", "me:");
-  const alive = [];
-  for (const name of keys) {
-    const profile = await store(env).get(name, "json");
-    if (profile) alive.push(name);
-    if (!profile?.settings?.enabled) continue;
-    profiles++;
-    const count = profile.countDate === today ? (profile.count || 0) : 0;
-    const allSent = new Set(profile.sentKeys || []);
-    const hits = evaluatePersonal(profile.settings, state, allSent, count);
-    if (!hits.length) continue;
-    let anyOk = false, dirty = false;
-    const results = {};
-    profile.sentByChannel = profile.sentByChannel || {};
-    for (const name of CHANNELS) {
-      const cfg = profile.channels?.[name] || {};
-      if (!channelEnabled(name, cfg) || !channelConfigured(name, cfg)) continue;
-      const sentCh = new Set(profile.sentByChannel[name] || []);
-      const pending = hits.filter(h => !sentCh.has(h.key));
-      if (!pending.length) { results[name] = "recorded"; continue; }
-      if (name === "inapp") {
-        const push = await sendPushToProfile(env, profile, {
-          title: "🎱 彩球監測通知",
-          body: pending.map(h => `${h.name}：${h.mode} ${h.length} 期（最新 ${h.last}）`).join("\n"),
-          url: "/?tab=notify", tag: "keno-" + pending[0].key,
-        }).catch(() => ({ sent: 0, removed: 0 }));
-        results[name] = push.sent > 0 ? "sent" : "recorded";
-        anyOk = true; dirty = true;
-        profile.sentByChannel[name] = [...sentCh, ...pending.map(h => h.key)].slice(-300);
-        continue;
-      }
-      let res;
-      try { res = await SENDERS[name](env, cfg, formatHits(pending)); }
-      catch (e) { res = { ok: false, error: String(e).slice(0, 120) }; }
-      cfg.status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"),
-                     at: new Date().toISOString() };
-      profile.channels[name] = cfg;
-      results[name] = res.ok ? "sent" : "failed";
-      dirty = true;
-      if (res.ok) {
-        anyOk = true;
-        profile.sentByChannel[name] = [...sentCh, ...pending.map(h => h.key)].slice(-300);
-      }
-    }
-    if (anyOk) {
-      notified++;
-      profile.sentKeys = [...allSent, ...hits.map(h => h.key)].slice(-300);
-      profile.countDate = today;
-      profile.count = count + hits.length;
-      const at = new Date().toISOString();
-      profile.deliveries = [...hits.map(h => ({
-        at, name: h.name, mode: h.mode, length: h.length, last: h.last,
-        period: h.period, strategy: !!h.strategy, results,
-      })), ...(profile.deliveries || [])].slice(0, 50);
-      dirty = true;
-    }
-    if (dirty) await store(env).put(name, JSON.stringify(profile));
+  for (let i = 0; i < keys.length; i += 5) {
+    const batch = keys.slice(i, i + 5);
+    const done = await Promise.all(batch.map(k => dispatchProfile(env, k, state, today)
+      .catch(e => { console.error("dispatch_failed", String(e)); return {}; })));
+    done.forEach((r, j) => {
+      if (!r.gone) alive.push(batch[j]);
+      if (r.active) profiles++;
+      if (r.notified) notified++;
+    });
   }
   if (alive.length !== keys.length)
     await store(env).put("idx:me", JSON.stringify(alive));
@@ -660,6 +723,11 @@ async function handleCollector(request, env) {
   }
   if (analysisHash) state.analysisHash = analysisHash;
   await store(env).put("state", JSON.stringify(state));
+  const [tg, personal] = await Promise.all([dispatchTelegram(env, state, prev), dispatchPersonal(env, state)]);
+  return Response.json({ ok: true, ...tg, personal, updated_at: state.updated_at });
+}
+
+async function dispatchTelegram(env, state, prev) {
   const today = taipeiDate();
   let notified = 0, subs = 0;
   const subKeys = await getIndex(env, "idx:sub", "sub:");
@@ -682,8 +750,7 @@ async function handleCollector(request, env) {
       await indexRemove(env, "idx:sub", name);
     }
   }
-  const personal = await dispatchPersonal(env, state);
-  return Response.json({ ok: true, subs, notified, personal, updated_at: state.updated_at });
+  return { subs, notified };
 }
 
 async function handleTelegram(request, env) {
@@ -947,6 +1014,19 @@ async function handlePersonal(request, env, url) {
     await store(env).put(key, JSON.stringify(profile));
     return Response.json({ ok: true, pushSubs: profile.pushSubs.length });
   }
+  if (url.pathname === "/api/me/line-quota" && request.method === "GET") {
+    // 只回 LINE 官方數字；讀不到就回錯誤，不推估
+    const cfg = profile.channels?.line || {};
+    if (!channelConfigured("line", cfg))
+      return Response.json({ ok: false, error: "not_configured" }, { status: 400 });
+    const get = path => sendRequest("line", "https://api.line.me/v2/bot/message/quota" + path,
+      { headers: { Authorization: `Bearer ${cfg.token}` } });
+    const [quota, usage] = await Promise.all([get(""), get("/consumption")]);
+    const { type, value } = quota.body, used = usage.body.totalUsage;
+    if (!quota.ok || !usage.ok || !Number.isFinite(used) || (type === "limited" ? !Number.isFinite(value) : type !== "none"))
+      return Response.json({ ok: false, error: quota.error || usage.error || "bad_response" }, { status: 502 });
+    return Response.json({ ok: true, limit: type === "limited" ? value : null, used, at: new Date().toISOString() });
+  }
   if (url.pathname === "/api/me/test" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
     const name = body.channel;
@@ -967,17 +1047,15 @@ async function handlePersonal(request, env, url) {
         title: "🎱 彩球監測測試通知",
         body: "手機跳通知已開啟。18+ 統計娛樂，無正期望規律。",
         url: "/?tab=notify", tag: "keno-test",
-      }).catch(() => ({ sent: 0, failed: 0, subs: 0, removed: 0 }));
+      });
       res = { ok: true };
       profile.deliveries = [{ at: new Date().toISOString(), name: "測試通知",
         mode: "站內測試", length: 0, last: "", period: "",
         results: { inapp: push.sent > 0 ? "sent" : "recorded" } },
         ...(profile.deliveries || [])].slice(0, 50);
     } else {
-      try {
-        res = await SENDERS[name](env, cfg,
-          "🎱 彩球監測測試通知：你的管道已串接。18+ 統計娛樂，無正期望規律。");
-      } catch (e) { res = { ok: false, error: String(e).slice(0, 120) }; }
+      res = await SENDERS[name](env, cfg,
+        "🎱 彩球監測測試通知：你的管道已串接。18+ 統計娛樂，無正期望規律。");
     }
     cfg.status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"),
                    at: new Date().toISOString(), test: true };
@@ -2216,7 +2294,7 @@ const CH_LABEL = { inapp: "站內紀錄", discord: "Discord", line: "LINE",
 const CH_HELP = {
   inapp: "在哪收到：紀錄在這頁下方「我的通知紀錄」看；開啟下方「手機跳通知」並加入主畫面後，鎖屏也會像 App 一樣跳通知。不會傳到 Muse 聊天。免填憑證。",
   discord: "在哪收到：手機 Discord 跳通知。要串你自己的：在你的 Discord 伺服器 → 伺服器設定 → 整合 → Webhook → 新增 Webhook → 選接收頻道 → 複製 Webhook 網址貼到這裡，儲存後按「送一則測試」確認。已串接時留空不變更。",
-  line: "在哪收到：手機 LINE 跳通知。要串你自己的 LINE 官方帳號（OA）：先加 OA 為好友並傳一則訊息，從 OA 的 Messaging API 取得你的 userId，再把 userId 與 channel access token 貼到這裡，儲存後按「送一則測試」確認。注意 LINE push 耗免費額度（約 200 則/月）。已串接時留空不變更。",
+  line: "在哪收到：手機 LINE 跳通知。要串你自己的 LINE 官方帳號（OA）：先加 OA 為好友並傳一則訊息，從 OA 的 Messaging API 取得你的 userId，再把 userId 與 channel access token 貼到這裡，儲存後按「送一則測試」確認。LINE 免費方案每月 200 則、不能加購，用完當月就收不到。已串接時留空不變更。",
   telegram: "在哪收到：手機 Telegram 跳通知。要串你自己的：先用 BotFather 建自己的 bot 取得 bot token，再對你的 bot 傳 /start 取得 chat id，兩個一起貼到這裡，儲存後按「送一則測試」確認。已串接時留空不變更。",
   whatsapp: "在哪收到：手機 WhatsApp 跳通知。要串你自己的：依 CallMeBot 啟用步驟用你的 WhatsApp 傳啟用訊息、取得本人 apikey，再把含國碼號碼與 apikey 貼到這裡，儲存後按「送一則測試」確認。CallMeBot 是第三方免費服務，穩定性不保證。已串接時留空不變更。",
 };
@@ -2310,6 +2388,26 @@ async function disablePush() {
   } catch (e) { setNotifyErr("關閉失敗：" + e.message); }
   finally { pushState.busy = false; renderNotify(); }
 }
+let lineQuota = null; // { at, ok, limit, used }；null = 還沒查
+function lineQuotaText() {
+  if (!lineQuota) return "LINE 本月則數：查詢中…";
+  if (!lineQuota.ok) return "LINE 本月則數：資料不足（讀不到 LINE 官方數字）";
+  return "LINE 本月已用 " + num(lineQuota.used) + (lineQuota.limit === null ? " 則（此方案無上限）"
+    : "／" + num(lineQuota.limit) + " 則，剩 " + num(Math.max(0, lineQuota.limit - lineQuota.used)) + " 則") +
+    "，LINE 官方數字，" + fmtTime(lineQuota.at) + " 查詢";
+}
+async function loadLineQuota() {
+  if (!profile?.channels.line?.configured || !draftChannels?.line) return;
+  if (lineQuota && Date.now() - lineQuota.t < 5 * 60000) return;
+  lineQuota = { ...lineQuota, t: Date.now() };
+  const r = await api("/api/me/line-quota").catch(() => ({ body: {} }));
+  lineQuota = { t: Date.now(), ok: false, ...r.body };
+  const el = $("line-quota");
+  if (el) el.textContent = lineQuotaText();
+}
+const SEND_ERR = { line_monthly_limit: "LINE 本月免費則數已用完，下個月恢復", line_timeout: "LINE 沒有回應",
+  discord_http_404: "這個 Webhook 已被刪除，請重新建立", discord_timeout: "Discord 沒有回應",
+  telegram_timeout: "Telegram 沒有回應" };
 function channelCard(name) {
   const c = profile.channels[name] || {};
   const on = !!draftChannels[name];
@@ -2329,6 +2427,10 @@ function channelCard(name) {
     if (name === "telegram" && botUsername)
       h += '<p class="small">共用 bot：<a href="https://t.me/' + esc(botUsername) + '">@' +
         esc(botUsername) + "</a>，先對它傳 /start，再填你的 chat_id（bot token 可留空）。</p>";
+    if (name === "line") h += '<div class="flex" style="margin-top:8px">' +
+      chip("只當手機推播的備援", draft.lineBackup ? "省則數" : "每次都送", draft.lineBackup, "toggle", "lineBackup") +
+      '</div><p class="small" style="margin-top:6px">開啟後，手機推播送出時不送 LINE，推播沒送出才由 LINE 補上；沒開「手機跳通知」時照樣送 LINE。</p>' +
+      (configured ? '<p class="small" id="line-quota">' + esc(lineQuotaText()) + "</p>" : "");
     for (const [field, label, placeholder, secret] of CH_FIELDS[name] || []) {
       h += '<div style="margin-top:8px"><label class="f" for="cred-' + name + "-" + field + '">' +
         esc(label) + '</label><input id="cred-' + name + "-" + field + '" type="' +
@@ -2345,7 +2447,7 @@ function channelCard(name) {
         CH_LABEL[name] + " 憑證。</p>";
     const st = c.status;
     if (st) h += '<p class="small" style="margin-top:6px">' +
-      (st.ok ? (name === "inapp" ? "上次寫入紀錄成功" : "上次送出成功") : "上次失敗：" + esc(st.error || "")) +
+      (st.ok ? (name === "inapp" ? "上次寫入紀錄成功" : "上次送出成功") : "上次失敗：" + esc(SEND_ERR[st.error] || st.error || "")) +
       "（" + fmtTime(st.at) + "）</p>";
   }
   return h + "</div>";
@@ -2469,7 +2571,8 @@ function renderNotify() {
     (notifyErr ? '<div class="toast err" role="alert">' + esc(notifyErr) + "</div>" : "");
   const deliveries = profile.deliveries || [];
   const resultText = results => Object.entries(results || {}).map(([c, r]) =>
-    (CH_LABEL[c] || c) + " " + (r === "sent" ? "已送出" : r === "recorded" ? "已記錄" : "送出失敗")
+    (CH_LABEL[c] || c) + " " + (r === "sent" ? "已送出" : r === "recorded" ? "已記錄" :
+      r === "saved" ? "未送（手機推播已送出，省則數）" : "送出失敗")
   ).join(" · ");
   h += card(null, null,
     '<p style="margin:0 0 6px;font-size:14px;font-weight:700">我的通知紀錄</p>' +
@@ -2486,6 +2589,7 @@ function renderNotify() {
     "notify-records");
   el.innerHTML = h;
   scheduleAutoSave();
+  loadLineQuota();
 }
 async function saveNotify(auto = false) {
   if (saving || !draft) return;
@@ -2800,28 +2904,28 @@ document.addEventListener("submit", e => {
   }
   renderAnalysis();
 });
-// ---- 倒數刷新：平常 60 秒；預計新一期資料上線時起 5 秒短刷（每期上限 6 次），刷到新期停；
-// 頁面沒在看（hidden）暫停，回到前景立即刷一次。 ----
-// 各來源開獎後多久才有資料差很多（約 30 秒到 2 分鐘），依上一期實際延遲決定何時開始刷。
+// ---- 倒數刷新：平常 60 秒；預計新一期資料上線時起短刷（前 2 次隔 5 秒，之後隔 10 秒，
+// 每期上限 8 次），刷到新期停；頁面沒在看（hidden）暫停，回到前景立即刷一次。 ----
+// 各來源開獎後多久才有資料差很多（約 40 秒到 2 分半），依上一期實際延遲決定何時開始刷。
 const waits = {}; // 遊戲 → { last: 最新一期時刻, lag: 開獎到上線延遲, n: 已短刷次數 }
 let refreshTimer = null;
 function nextRefreshMs() {
   const now = Date.now();
-  let delay = 60000, waiting = false;
+  let delay = 60000;
   for (const g of GAMES) {
     const last = lastDrawMs(g);
     // 無時間欄（加拿大）或超過 30 分鐘沒新期（停開/來源故障）不驅動短刷
     if (last === null || now - last > 30 * 60000) continue;
     const w = waits[g.id] ||= { last, lag: 14000, n: 0 };
     if (w.last !== last) {
-      w.lag = Math.min(150000, Math.max(10000, new Date(S.updated_at) - last));
+      w.lag = Math.min(150000, Math.max(10000, new Date(S.updated_at) - last)) + 2000;
       w.last = last; w.n = 0;
     }
     const ms = last + g.intervalMin * 60000 + w.lag - now;
     if (ms > 0) delay = Math.min(delay, ms);
-    else if (w.n < 6) { w.n++; waiting = true; }
+    else if (w.n < 8) delay = Math.min(delay, ++w.n <= 2 ? 5000 : 10000);
   }
-  return Math.max(1000, waiting ? Math.min(5000, delay) : delay);
+  return Math.max(1000, delay);
 }
 function scheduleRefresh() {
   clearTimeout(refreshTimer);
@@ -2855,7 +2959,7 @@ function scheduleRefresh() {
 
 let pageTag = null;
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/" && request.method === "GET") {
       // 頁面沒改版就回 304，重開不用再下載整頁
@@ -2911,7 +3015,11 @@ export default {
       return Response.json({ ok: true });
     }
     if (url.pathname === "/api/collector/claim" && request.method === "POST") return handleCollectorClaim(request, env);
-    if (url.pathname === "/api/collector/state" && request.method === "POST") return handleCollector(request, env);
+    if (url.pathname === "/api/collector/state" && request.method === "POST") {
+      const job = handleCollector(request, env);
+      ctx?.waitUntil?.(job.catch(() => {})); // 推送端先斷線也把通知送完
+      return job;
+    }
     if (url.pathname === "/tg/webhook" && request.method === "POST") return handleTelegram(request, env);
     if (url.pathname.startsWith("/api/me")) return handlePersonal(request, env, url);
     if (url.pathname === "/health") return Response.json({ ok: true, bot_configured: !!env.TG_BOT_TOKEN, storage: env.DB ? "d1" : "kv" });

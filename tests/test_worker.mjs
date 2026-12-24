@@ -419,14 +419,14 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     assert.equal(countdownSec({ id: "taiwan", intervalMin: 5 }), 224);
     assert.equal(countdownSec({ id: "midnight", intervalMin: 5 }), 104, "跨日往回推一天");
     assert.equal(countdownSec({ id: "canada_w", intervalMin: 5 }), 223, "無時間欄用更新時刻估");
-    // 09:35 那期還沒進來：5 秒短刷最多 6 次，之後回 60 秒；停開（斯洛伐克）不驅動
-    assert.deepEqual(Array.from({ length: 7 }, nextRefreshMs),
-      [5000, 5000, 5000, 5000, 5000, 5000, 60000]);
+    // 09:35 那期還沒進來：先 5 秒、再 10 秒短刷，最多 8 次後回 60 秒；停開（斯洛伐克）不驅動
+    assert.deepEqual(Array.from({ length: 9 }, nextRefreshMs),
+      [5000, 5000, 10000, 10000, 10000, 10000, 10000, 10000, 60000]);
     times.taiwan = "09:35";                      // 刷到新期：停短刷
     S.updated_at = "2026-12-24T09:36:10+08:00"; // 這期開獎後 70 秒才上線
     assert.equal(nextRefreshMs(), 60000);
     Date.now = () => Date.UTC(2026, 11, 24, 1, 40, 30);
-    assert.equal(nextRefreshMs(), 40000, "下一期照上次延遲 70 秒，09:41:10 才開始刷");
+    assert.equal(nextRefreshMs(), 42000, "下一期照上次延遲 70 秒＋2 秒，09:41:12 才開始刷");
   } finally { Date.now = realNow; }
   // ETag：沒改版回 304、不送內容
   const first = await worker.fetch(req("/"), env), tag = first.headers.get("ETag");
@@ -435,4 +435,134 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
   assert.equal(cached.status, 304);
   assert.equal(await cached.text(), "");
   console.log("COUNTDOWN REFRESH TESTS PASS");
+}
+
+// ---- 即時派送：同時送、逐管道補送、LINE 省則數（2026-12-24）----
+{
+  const realFetch = globalThis.fetch, realTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = () => realTimeout.call(AbortSignal, 150); // 測試不等真的 8 秒
+  const TOKEN = "dispatch-token-" + "d".repeat(24);
+  const HASH = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(TOKEN))).toString("hex");
+  const vk = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const vapid = { publicKey: b64urlEncode(await crypto.subtle.exportKey("raw", vk.publicKey)),
+    privateJwk: await crypto.subtle.exportKey("jwk", vk.privateKey) };
+  const rk = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const phoneSub = { endpoint: "https://push.example.com/p1", keys: {
+    p256dh: b64urlEncode(await crypto.subtle.exportKey("raw", rk.publicKey)),
+    auth: b64urlEncode(new Uint8Array(16)) } };
+  const LINE = { enabled: true, userId: "U" + "a".repeat(32), token: "t".repeat(30) };
+  const DISCORD = { enabled: true, webhook };
+  const TG = { enabled: true, chatId: "9", botToken: "1:" + "x".repeat(32) };
+  const st = (oregon, taiwan, same = 7) => ({ updated_at: "t" + oregon + taiwan, periods: { oregon, taiwan }, streams: {
+    "oregon.sum.size": { name: "Oregon", same, alt: 1, last: "大" },
+    "taiwan.sum.size": { name: "台灣", same: 1, alt: 1, last: "小" } } });
+  // 建一個環境：handler 依主機決定回應，calls 記錄每次對外呼叫
+  function setup(profile, handler) {
+    const kv = new Map([["collector:token_hash", HASH], ["push:vapid", JSON.stringify(vapid)],
+      ["idx:me", '["me:u"]'], ["idx:sub", "[]"], ["state", JSON.stringify(st("1", "1", 6))],
+      ["me:u", JSON.stringify({ sentKeys: [], sentByChannel: {}, deliveries: [], count: 0, ...profile,
+        settings: { enabled: true, ...profile.settings } })]]);
+    const env = { KV: { get: async (k, t) => { const v = kv.get(k) ?? null; return v && t === "json" ? JSON.parse(v) : v; },
+      put: async (k, v) => { kv.set(k, v); }, delete: async k => { kv.delete(k); }, list: async () => ({ keys: [] }) } };
+    const calls = [];
+    globalThis.fetch = async (url, o = {}) => {
+      const u = String(url), host = new URL(u).host.replace(/^api\.|\.(com|me|org)$/g, "").split(".")[0];
+      const call = { host, url: u, start: performance.now(), id: o.headers?.["X-Line-Retry-Key"] };
+      calls.push(call);
+      const [status, body, wait = 0, headers] = handler(host, calls.filter(c => c.host === host).length, u) || [200, { ok: true }];
+      await new Promise((res, rej) => { const t = setTimeout(res, wait);
+        o.signal?.addEventListener("abort", () => { clearTimeout(t); rej(o.signal.reason); }); });
+      return new Response(JSON.stringify(body ?? {}), { status, headers });
+    };
+    const push = async (state, ctx) => (await worker.fetch(new Request("https://x/api/collector/state", { method: "POST",
+      headers: { Authorization: "Bearer " + TOKEN }, body: JSON.stringify(state) }), env, ctx)).json();
+    const prof = () => kv.has("me:u") ? JSON.parse(kv.get("me:u")) : null;
+    const count = h => calls.filter(c => c.host === h).length;
+    return { kv, env, calls, push, prof, count };
+  }
+  try {
+    const all = { inapp: { enabled: true }, discord: DISCORD, line: LINE, telegram: TG };
+    // 1. Discord 暫時失敗：只補送 Discord，其他管道不重送、次數不重算、紀錄更新
+    let down = true;
+    let t = setup({ channels: all }, h => h === "discord" && down ? [500, {}] : null);
+    await t.push(st("2", "1"));
+    assert.deepEqual([t.count("discord"), t.count("line"), t.count("telegram")], [2, 1, 1], "失敗馬上補一次");
+    assert.equal(t.prof().deliveries[0].results.discord, "failed");
+    assert.deepEqual(t.prof().retry.discord.keys, ["oregon.sum.size|連續一樣|2"]);
+    down = false;
+    await t.push(st("2", "2")); // 台灣開新期，Oregon 那次命中仍成立
+    assert.deepEqual([t.count("discord"), t.count("line"), t.count("telegram")], [3, 1, 1], "只補送失敗的管道");
+    assert.equal(t.prof().deliveries.length, 1);
+    assert.equal(t.prof().deliveries[0].results.discord, "sent");
+    assert.equal(t.prof().count, 1);
+    assert.equal(t.prof().retry, undefined);
+    await t.push(st("2", "3"));
+    assert.equal(t.calls.length, 5, "補送成功後不再送");
+    // 2. 連續已中斷：放棄補送
+    t = setup({ channels: { discord: DISCORD } }, () => [500, {}]);
+    await t.push(st("2", "1")); const n = t.calls.length;
+    await t.push(st("3", "1", 1));
+    assert.equal(t.calls.length, n); assert.equal(t.prof().retry, undefined);
+    // 3. 上線前的歷史（無 retry 欄位）不重送
+    t = setup({ channels: all, sentKeys: ["oregon.sum.size|連續一樣|2"] }, () => null);
+    await t.push(st("2", "1")); assert.equal(t.calls.length, 0, "歷史通知不重送");
+    // 4. 永久錯誤（Webhook 已刪、LINE 月額度用完）不補送
+    t = setup({ channels: { discord: DISCORD, line: LINE } }, h => h === "discord" ? [404, {}]
+      : [429, { message: "You have reached your monthly limit." }]);
+    await t.push(st("2", "1")); await t.push(st("2", "2"));
+    assert.deepEqual([t.count("discord"), t.count("line")], [1, 1]);
+    assert.equal(t.prof().channels.line.status.error, "line_monthly_limit");
+    assert.equal(t.prof().retry, undefined);
+    // 5. 同時送：慢的（逾時）Discord 不拖住 LINE／Telegram
+    t = setup({ channels: all }, h => h === "discord" ? [200, {}, 5000] : null);
+    await t.push(st("2", "1"));
+    const start = h => t.calls.find(c => c.host === h).start;
+    assert.ok(Math.max(start("line"), start("telegram")) - start("discord") < 100, "管道同時開始");
+    assert.equal(t.prof().channels.discord.status.error, "discord_timeout");
+    assert.equal(t.count("discord"), 1, "逾時留到下次推送再補");
+    assert.ok(t.prof().retry.discord);
+    // 6. LINE 重送沿用同一把 key；409 = 先前已收下
+    t = setup({ channels: { line: LINE } }, (h, i) => i <= 2 ? [500, {}] : [409, { message: "The retry key is already accepted." }]);
+    await t.push(st("2", "1")); await t.push(st("2", "2"));
+    assert.equal(new Set(t.calls.map(c => c.id)).size, 1);
+    assert.match(t.calls[0].id, /^[0-9a-f-]{36}$/);
+    assert.equal(t.prof().channels.line.status.ok, true);
+    // 7. 省 LINE：手機推播送出就不送 LINE；推播失敗、沒裝置、沒開省則數都照送
+    const line = { inapp: { enabled: true }, line: LINE };
+    t = setup({ settings: { lineBackup: true }, channels: line, pushSubs: [phoneSub] }, () => null);
+    await t.push(st("2", "1"));
+    assert.deepEqual([t.count("push"), t.count("line")], [1, 0]);
+    assert.equal(t.prof().deliveries[0].results.line, "saved");
+    t = setup({ settings: { lineBackup: true }, channels: line, pushSubs: [phoneSub] }, h => h === "push" ? [503, {}] : null);
+    await t.push(st("2", "1"));
+    assert.deepEqual([t.count("push"), t.count("line")], [2, 1], "推播沒送出由 LINE 補上");
+    t = setup({ settings: { lineBackup: true }, channels: line }, () => null);
+    await t.push(st("2", "1")); assert.equal(t.count("line"), 1, "沒開手機推播照送 LINE");
+    t = setup({ channels: line, pushSubs: [phoneSub] }, () => null);
+    await t.push(st("2", "1")); assert.deepEqual([t.count("push"), t.count("line")], [1, 1], "預設每次都送");
+    // 8. 送出途中改設定不被蓋掉；取消訂閱不復活
+    t = setup({ channels: { discord: DISCORD } }, () => { const p = t.prof(); p.settings.threshold = 9;
+      t.kv.set("me:u", JSON.stringify(p)); return null; });
+    await t.push(st("2", "1"));
+    assert.equal(t.prof().settings.threshold, 9); assert.equal(t.prof().deliveries.length, 1);
+    t = setup({ channels: { discord: DISCORD } }, () => { t.kv.delete("me:u"); return null; });
+    await t.push(st("2", "1")); assert.equal(t.prof(), null);
+    // 9. 推送端斷線也送完
+    t = setup({ channels: { discord: DISCORD } }, () => null);
+    let waited = 0; await t.push(st("2", "1"), { waitUntil: () => { waited++; } });
+    assert.equal(waited, 1);
+    // 10. LINE 則數只回官方數字
+    const quota = async handler => { const code = "k" + "1".repeat(32);
+      const q = setup({}, handler);
+      const key = "me:" + Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code))).toString("hex");
+      q.kv.set(key, JSON.stringify({ settings: {}, channels: { line: LINE } }));
+      return (await worker.fetch(new Request("https://x/api/me/line-quota", { headers: { "X-Personal-Code": code } }), q.env)).json(); };
+    let q = await quota((h, i, u) => [200, u.endsWith("consumption") ? { totalUsage: 87 } : { type: "limited", value: 200 }]);
+    assert.deepEqual([q.ok, q.limit, q.used], [true, 200, 87]);
+    q = await quota((h, i, u) => [200, u.endsWith("consumption") ? { totalUsage: 5 } : { type: "none" }]);
+    assert.deepEqual([q.ok, q.limit], [true, null]);
+    assert.equal((await quota(() => [401, {}])).ok, false);
+    assert.equal((await quota(() => [200, {}])).ok, false, "缺欄位不推估");
+  } finally { globalThis.fetch = realFetch; AbortSignal.timeout = realTimeout; }
+  console.log("DISPATCH TESTS PASS");
 }
