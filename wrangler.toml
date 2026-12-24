@@ -9,3 +9,7 @@ id = "ad2b665d4f66438fa579aca6fb338637"
 
 [vars]
 CLAIM_OPEN = "0"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "keno-monitor-db"

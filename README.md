@@ -186,3 +186,14 @@ collector 每 2 分鐘推送原本每次 2 write（state+analysis）+2 list（me
 （idx:me/idx:sub）不再 list、analysis 每 15 次推送（約 30 分鐘）才附且內容
 未變不重寫、資料未變不寫 state 不重派送。優化後估算 write 約 770–900/日
 （state 720+analysis 48+通知 profile）、list 約 0、read 約 5,000/日。
+
+### 額度優化二期（2026-12-24 使用者選「兩個都做」）
+1. 只在開新期/資料變了才推送：push_state.py 指紋（期號+16種 streak+最新開獎）
+   未變不推不派送，心跳 15 分鐘一次防漏；analysis 約 30 分鐘附一次。
+   斯洛伐克 2 分鐘一期，全源正常時幾乎每推必變（約 720 推/日），即時性不退步；
+   停開/來源故障時段省空推。
+2. 資料層 KV→D1：wrangler.toml [[d1_databases]] binding DB（database_name
+   keno-monitor-db，部署自動建置）；Worker store() shim 以 kv_store 表存原
+   key-value 格式，D1 讀不到回退 KV 並回填、delete 墓碑防復活，舊訂閱者
+   設定/推播/VAPID 零遺失遷移。D1 免費寫入 100,000/日（KV write 1,000/日的
+   100 倍）；遷移後 KV 只剩回退讀取，write 約 0。/health 回 storage 欄位查證。

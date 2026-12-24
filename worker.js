@@ -38,6 +38,74 @@ export function strategyCap(variant) {
 }
 const OPPOSITE = { "大": "小", "小": "大", "單": "雙", "雙": "單" };
 
+
+// ---- 資料層：D1 優先、KV 備援（2026-12-24 額度優化）----
+// KV write/list 免費各 1,000/日太緊；D1 免費寫入 100,000/日。kv_store 表以
+// key-value 形式存原 KV 資料（state/analysis/訂閱者/推播/VAPID 全同格式），
+// 讀不到 D1 時回退讀 KV 並回填，舊訂閱者零遷移遺失；delete 寫墓碑防 KV 復活。
+let d1Ready = null;
+function store(env) {
+  if (!env.DB) return env.KV;
+  const db = env.DB;
+  const ready = () => d1Ready || (d1Ready = db.prepare(
+    "CREATE TABLE IF NOT EXISTS kv_store (k TEXT PRIMARY KEY, v TEXT, exp INTEGER)").run());
+  const parse = (raw, type) => type === "json" ? JSON.parse(raw) : raw;
+  return {
+    async get(key, type) {
+      await ready();
+      const row = await db.prepare("SELECT v, exp FROM kv_store WHERE k = ?").bind(key).first();
+      if (row) {
+        if (row.exp === -1) return null; // 墓碑：已刪除，不回退 KV
+        if (row.exp && row.exp * 1000 < Date.now()) return null;
+        return parse(row.v, type);
+      }
+      if (store(env)) {
+        const raw = await env.KV.get(key);
+        if (raw != null) {
+          await db.prepare("INSERT OR IGNORE INTO kv_store (k, v, exp) VALUES (?, ?, NULL)")
+            .bind(key, raw).run();
+          return parse(raw, type);
+        }
+      }
+      return null;
+    },
+    async put(key, value, opts = {}) {
+      await ready();
+      const exp = opts.expirationTtl ? Math.floor(Date.now() / 1000) + opts.expirationTtl : null;
+      await db.prepare("INSERT INTO kv_store (k, v, exp) VALUES (?, ?, ?) " +
+        "ON CONFLICT(k) DO UPDATE SET v = excluded.v, exp = excluded.exp")
+        .bind(key, String(value), exp).run();
+    },
+    async delete(key) {
+      await ready();
+      await db.prepare("INSERT INTO kv_store (k, v, exp) VALUES (?, '', -1) " +
+        "ON CONFLICT(k) DO UPDATE SET v = '', exp = -1").bind(key).run();
+    },
+    async list({ prefix = "" } = {}) {
+      await ready();
+      const { results } = await db.prepare(
+        "SELECT k, exp FROM kv_store WHERE k LIKE ?").bind(prefix + "%").all();
+      const now = Math.floor(Date.now() / 1000);
+      const names = new Set(results.filter(r => r.exp !== -1 && !(r.exp && r.exp < now)).map(r => r.k));
+      const tomb = new Set(results.filter(r => r.exp === -1).map(r => r.k));
+      if (store(env)) {
+        const kvList = await env.KV.list({ prefix });
+        for (const { name } of kvList.keys) {
+          if (names.has(name) || tomb.has(name)) continue;
+          const raw = await env.KV.get(name);
+          if (raw != null) {
+            await db.prepare("INSERT OR IGNORE INTO kv_store (k, v, exp) VALUES (?, ?, NULL)")
+              .bind(name, raw).run();
+            names.add(name);
+          }
+        }
+      }
+      return { keys: [...names].map(name => ({ name })) };
+    },
+  };
+}
+export { store as _storeForTest };
+
 // ---- Telegram 訂閱（第一階段，門檻範圍與空間一致 3–12） ----
 export function normalizeSettings(s = {}) {
   const t = Number.isInteger(s.threshold) ? s.threshold : DEFAULT_THRESHOLD;
@@ -364,7 +432,7 @@ export async function encryptPushPayload(subscription, payloadText) {
 }
 let vapidCache = null;
 async function vapidJwt(env, endpoint) {
-  const vapid = vapidCache || (vapidCache = await env.KV.get(VAPID_KV_KEY, "json"));
+  const vapid = vapidCache || (vapidCache = await store(env).get(VAPID_KV_KEY, "json"));
   if (!vapid?.publicKey || !vapid?.privateJwk) return null;
   const enc = o => b64urlEncode(new TextEncoder().encode(JSON.stringify(o)));
   const unsigned = enc({ typ: "JWT", alg: "ES256" }) + "." + enc({
@@ -418,22 +486,22 @@ export function validPushSubscription(sub) {
 // list me:/sub:（2×720=1,440/日）必爆 list；改索引 key 維護名單，派送只讀索引。
 // 索引不存在時 list 一次種子化，之後建立/刪除時同步更新索引。
 async function getIndex(env, idxKey, prefix) {
-  const idx = await env.KV.get(idxKey, "json");
+  const idx = await store(env).get(idxKey, "json");
   if (Array.isArray(idx)) return idx;
-  const list = await env.KV.list({ prefix });
+  const list = await store(env).list({ prefix });
   const keys = list.keys.map(k => k.name);
-  await env.KV.put(idxKey, JSON.stringify(keys));
+  await store(env).put(idxKey, JSON.stringify(keys));
   return keys;
 }
 async function indexAdd(env, idxKey, key) {
-  const idx = await env.KV.get(idxKey, "json");
+  const idx = await store(env).get(idxKey, "json");
   if (!Array.isArray(idx) || idx.includes(key)) return; // 未種子化時下次派送 list 會含新 key
-  await env.KV.put(idxKey, JSON.stringify([...idx, key]));
+  await store(env).put(idxKey, JSON.stringify([...idx, key]));
 }
 async function indexRemove(env, idxKey, key) {
-  const idx = await env.KV.get(idxKey, "json");
+  const idx = await store(env).get(idxKey, "json");
   if (!Array.isArray(idx) || !idx.includes(key)) return;
-  await env.KV.put(idxKey, JSON.stringify(idx.filter(k => k !== key)));
+  await store(env).put(idxKey, JSON.stringify(idx.filter(k => k !== key)));
 }
 
 // 逐個人訂閱者派送：每管道獨立去重與狀態，失敗不影響他人/他管道。
@@ -444,7 +512,7 @@ async function dispatchPersonal(env, state) {
   const keys = await getIndex(env, "idx:me", "me:");
   const alive = [];
   for (const name of keys) {
-    const profile = await env.KV.get(name, "json");
+    const profile = await store(env).get(name, "json");
     if (profile) alive.push(name);
     if (!profile?.settings?.enabled) continue;
     profiles++;
@@ -498,10 +566,10 @@ async function dispatchPersonal(env, state) {
       })), ...(profile.deliveries || [])].slice(0, 50);
       dirty = true;
     }
-    if (dirty) await env.KV.put(name, JSON.stringify(profile));
+    if (dirty) await store(env).put(name, JSON.stringify(profile));
   }
   if (alive.length !== keys.length)
-    await env.KV.put("idx:me", JSON.stringify(alive));
+    await store(env).put("idx:me", JSON.stringify(alive));
   return { profiles, notified };
 }
 
@@ -527,7 +595,7 @@ export function validCollectorToken(t) {
 async function collectorAuthorized(request, env) {
   const m = /^Bearer\s+(\S+)$/.exec(request.headers.get("Authorization") || "");
   if (!m || !validCollectorToken(m[1])) return false;
-  const stored = await env.KV.get(COLLECTOR_HASH_KEY);
+  const stored = await store(env).get(COLLECTOR_HASH_KEY);
   if (!stored) return false;
   return timingSafeEqual(await sha256hex(m[1]), stored);
 }
@@ -535,7 +603,7 @@ async function collectorAuthorized(request, env) {
 async function handleCollectorClaim(request, env) {
   if (String(env.CLAIM_OPEN) !== "1")
     return Response.json({ ok: false, error: "claim_closed" }, { status: 403 });
-  if (await env.KV.get(COLLECTOR_HASH_KEY))
+  if (await store(env).get(COLLECTOR_HASH_KEY))
     return Response.json({ ok: false, error: "already_claimed" }, { status: 409 });
   const body = await request.json().catch(() => null);
   if (!validCollectorToken(body?.token))
@@ -543,14 +611,14 @@ async function handleCollectorClaim(request, env) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   const bucket = Math.floor(Date.now() / 600000);
   const attemptKey = "claimattempt:" + (await sha256hex(ip)).slice(0, 16) + ":" + bucket;
-  const attempts = Number(await env.KV.get(attemptKey)) || 0;
+  const attempts = Number(await store(env).get(attemptKey)) || 0;
   if (attempts >= CLAIM_MAX_ATTEMPTS)
     return Response.json({ ok: false, error: "too_many_claim_attempts" }, { status: 429 });
-  await env.KV.put(attemptKey, String(attempts + 1), { expirationTtl: 900 });
+  await store(env).put(attemptKey, String(attempts + 1), { expirationTtl: 900 });
   // 認領前再查一次，縮小並發窗口（KV 無 CAS，窗口靠 CLAIM_OPEN 短暫開啟控制）
-  if (await env.KV.get(COLLECTOR_HASH_KEY))
+  if (await store(env).get(COLLECTOR_HASH_KEY))
     return Response.json({ ok: false, error: "already_claimed" }, { status: 409 });
-  await env.KV.put(COLLECTOR_HASH_KEY, await sha256hex(body.token));
+  await store(env).put(COLLECTOR_HASH_KEY, await sha256hex(body.token));
   return Response.json({ ok: true, claimed: true });
 }
 
@@ -568,7 +636,7 @@ async function handleCollector(request, env) {
   } catch { state = null; }
   if (!state || !state.streams || !state.periods)
     return Response.json({ ok: false, error: "bad_state" }, { status: 400 });
-  const prev = await env.KV.get("state", "json");
+  const prev = await store(env).get("state", "json");
   const analysis = state.analysis || null;
   delete state.analysis;
   // 資料沒變（期號與 streak 全同）不寫 KV、不重派送，省 write 額度；
@@ -580,20 +648,20 @@ async function handleCollector(request, env) {
     const { computed_at, ...rest } = analysis;
     analysisHash = await sha256hex(JSON.stringify(rest));
     if (analysisHash !== prev?.analysisHash)
-      await env.KV.put("analysis", JSON.stringify(analysis));
+      await store(env).put("analysis", JSON.stringify(analysis));
   }
   if (unchanged) {
     if (analysisHash !== prev.analysisHash) // 只補存 hash，避免下次重寫 analysis
-      await env.KV.put("state", JSON.stringify({ ...prev, analysisHash }));
+      await store(env).put("state", JSON.stringify({ ...prev, analysisHash }));
     return Response.json({ ok: true, unchanged: true, updated_at: prev.updated_at });
   }
   if (analysisHash) state.analysisHash = analysisHash;
-  await env.KV.put("state", JSON.stringify(state));
+  await store(env).put("state", JSON.stringify(state));
   const today = taipeiDate();
   let notified = 0, subs = 0;
   const subKeys = await getIndex(env, "idx:sub", "sub:");
   for (const name of subKeys) {
-    const sub = await env.KV.get(name, "json");
+    const sub = await store(env).get(name, "json");
     if (!sub) continue;
     subs++;
     const sent = new Set(sub.sentKeys || []);
@@ -605,9 +673,9 @@ async function handleCollector(request, env) {
       notified++;
       sub.sentKeys = [...sent, ...hits.map(h => h.key)].slice(-200);
       sub.countDate = today; sub.count = count + hits.length;
-      await env.KV.put(name, JSON.stringify(sub));
+      await store(env).put(name, JSON.stringify(sub));
     } else if (res.status === 403) {
-      await env.KV.delete(name);
+      await store(env).delete(name);
       await indexRemove(env, "idx:sub", name);
     }
   }
@@ -626,26 +694,26 @@ async function handleTelegram(request, env) {
   const key = `sub:${chatId}`;
   const cmd = parseCommand(msg.text);
   if (cmd.type === "start") {
-    const existing = await env.KV.get(key, "json");
+    const existing = await store(env).get(key, "json");
     if (!existing) {
-      await env.KV.put(key, JSON.stringify(
+      await store(env).put(key, JSON.stringify(
         { chatId, settings: normalizeSettings({}), sentKeys: [], count: 0, countDate: taipeiDate() }));
       await indexAdd(env, "idx:sub", key);
     }
     await tgSend(env, chatId, "訂閱完成。\n" + HELP);
   } else if (cmd.type === "stop") {
-    await env.KV.delete(key);
+    await store(env).delete(key);
     await indexRemove(env, "idx:sub", key);
     await tgSend(env, chatId, "已退訂，設定已刪除。");
   } else if (cmd.type === "set") {
-    const sub = await env.KV.get(key, "json") ||
+    const sub = await store(env).get(key, "json") ||
       { chatId, settings: normalizeSettings({}), sentKeys: [], count: 0, countDate: taipeiDate() };
     sub.settings = normalizeSettings({ ...sub.settings, ...cmd.patch });
-    await env.KV.put(key, JSON.stringify(sub));
+    await store(env).put(key, JSON.stringify(sub));
     await indexAdd(env, "idx:sub", key);
     await tgSend(env, chatId, `設定已更新：${JSON.stringify(sub.settings)}`);
   } else if (cmd.type === "status") {
-    const sub = await env.KV.get(key, "json");
+    const sub = await store(env).get(key, "json");
     await tgSend(env, chatId, sub ? `目前設定：${JSON.stringify(normalizeSettings(sub.settings))}` : "尚未訂閱，傳 /start 訂閱。");
   } else if (cmd.type === "error") {
     await tgSend(env, chatId, cmd.message);
@@ -762,8 +830,8 @@ async function handleHealthCheck(env) {
       sanitized.streamModes["taiwan.sum.size"] === "both" &&
       sanitized.strategyN === 9 && sanitized.strategyVariant === "mart6",
       "超界門檻夾回 3–12、接近警示 < 門檻、每種模式與策略防呆");
-  const state = await env.KV.get("state", "json");
-  const analysis = await env.KV.get("analysis", "json");
+  const state = await store(env).get("state", "json");
+  const analysis = await store(env).get("analysis", "json");
   const streamCount = Object.keys(state?.streams || {}).length;
   add("collector-state", "collector 推送狀態", streamCount === 16,
       streamCount === 16 ? `16 種即時資料已推送，更新於 ${state.updated_at || "未知"}`
@@ -799,13 +867,13 @@ async function loadProfile(request, env) {
   const code = request.headers.get("X-Personal-Code") || "";
   const key = await profileKey(code);
   if (!key) return { error: "bad_code", status: 401 };
-  const profile = await env.KV.get(key, "json");
+  const profile = await store(env).get(key, "json");
   if (!profile) return { error: "not_found", status: 404 };
   return { key, profile };
 }
 
 async function seedBaseline(env, profile) {
-  const state = await env.KV.get("state", "json");
+  const state = await store(env).get("state", "json");
   if (!state) return;
   const hits = evaluatePersonal(profile.settings, state, new Set(profile.sentKeys || []), 0);
   if (hits.length)
@@ -815,7 +883,7 @@ async function seedBaseline(env, profile) {
 async function handlePersonalCreate(request, env) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   const ipKey = "ipcreate:" + (await sha256hex(ip)).slice(0, 16) + ":" + taipeiDate();
-  const made = Number(await env.KV.get(ipKey)) || 0;
+  const made = Number(await store(env).get(ipKey)) || 0;
   // 自動裝置身分：同網路多裝置共用額度，放寬但仍防濫建
   if (made >= 20) return Response.json({ ok: false, error: "too_many_profiles_today" }, { status: 429 });
   const code = generateCode();
@@ -825,9 +893,9 @@ async function handlePersonalCreate(request, env) {
                     sentKeys: [], sentByChannel: {}, deliveries: [], count: 0,
                     countDate: taipeiDate(), createdAt: new Date().toISOString() };
   await seedBaseline(env, profile);
-  await env.KV.put(key, JSON.stringify(profile));
+  await store(env).put(key, JSON.stringify(profile));
   await indexAdd(env, "idx:me", key);
-  await env.KV.put(ipKey, String(made + 1), { expirationTtl: 90000 });
+  await store(env).put(ipKey, String(made + 1), { expirationTtl: 90000 });
   return Response.json({ ok: true, code, profile: publicProfile(profile) });
 }
 
@@ -848,11 +916,11 @@ async function handlePersonal(request, env, url) {
     profile.settings = normalizePersonal(body.settings || {});
     profile.channels = merged.channels;
     await seedBaseline(env, profile);
-    await env.KV.put(key, JSON.stringify(profile));
+    await store(env).put(key, JSON.stringify(profile));
     return Response.json({ ok: true, profile: publicProfile(profile) });
   }
   if (url.pathname === "/api/me" && request.method === "DELETE") {
-    await env.KV.delete(key);
+    await store(env).delete(key);
     await indexRemove(env, "idx:me", key);
     return Response.json({ ok: true, deleted: true });
   }
@@ -865,13 +933,13 @@ async function handlePersonal(request, env, url) {
       at: new Date().toISOString() };
     profile.pushSubs = [sub, ...(profile.pushSubs || [])
       .filter(x => x.endpoint !== sub.endpoint)].slice(0, 5);
-    await env.KV.put(key, JSON.stringify(profile));
+    await store(env).put(key, JSON.stringify(profile));
     return Response.json({ ok: true, pushSubs: profile.pushSubs.length });
   }
   if (url.pathname === "/api/me/push" && request.method === "DELETE") {
     const body = await request.json().catch(() => ({}));
     profile.pushSubs = (profile.pushSubs || []).filter(x => x.endpoint !== body?.endpoint);
-    await env.KV.put(key, JSON.stringify(profile));
+    await store(env).put(key, JSON.stringify(profile));
     return Response.json({ ok: true, pushSubs: profile.pushSubs.length });
   }
   if (url.pathname === "/api/me/test" && request.method === "POST") {
@@ -909,7 +977,7 @@ async function handlePersonal(request, env, url) {
     cfg.status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"),
                    at: new Date().toISOString(), test: true };
     profile.channels[name] = cfg;
-    await env.KV.put(key, JSON.stringify(profile));
+    await store(env).put(key, JSON.stringify(profile));
     return Response.json({ ok: res.ok, channel: name, push,
       error: res.ok ? null : cfg.status.error }, { status: res.ok ? 200 : 502 });
   }
@@ -2771,12 +2839,12 @@ export default {
     if (url.pathname === "/" && request.method === "GET")
       return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60" } });
     if (url.pathname === "/api/state" && request.method === "GET") {
-      const state = await env.KV.get("state", "json") || { streams: {}, periods: {} };
+      const state = await store(env).get("state", "json") || { streams: {}, periods: {} };
       return Response.json({ ...state, bot_username: env.TG_BOT_USERNAME || null },
         { headers: { "Cache-Control": "public, max-age=30" } });
     }
     if (url.pathname === "/api/analysis" && request.method === "GET") {
-      const analysis = await env.KV.get("analysis", "json");
+      const analysis = await store(env).get("analysis", "json");
       return Response.json({ ok: !!analysis, analysis },
         { headers: { "Cache-Control": "public, max-age=60" } });
     }
@@ -2798,7 +2866,7 @@ export default {
       return new Response(Uint8Array.from(atob(ICONS[url.pathname]), c => c.charCodeAt(0)),
         { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800" } });
     if (url.pathname === "/api/push/vapid-public" && request.method === "GET") {
-      const vapid = await env.KV.get(VAPID_KV_KEY, "json");
+      const vapid = await store(env).get(VAPID_KV_KEY, "json");
       return Response.json({ ok: !!vapid?.publicKey, publicKey: vapid?.publicKey || null });
     }
     if (url.pathname === "/api/collector/vapid" && request.method === "POST") {
@@ -2810,7 +2878,7 @@ export default {
         await crypto.subtle.importKey("jwk", body.privateJwk,
           { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
       } catch { return Response.json({ ok: false, error: "bad_vapid" }, { status: 400 }); }
-      await env.KV.put(VAPID_KV_KEY, JSON.stringify(
+      await store(env).put(VAPID_KV_KEY, JSON.stringify(
         { publicKey: body.publicKey, privateJwk: body.privateJwk }));
       return Response.json({ ok: true });
     }
@@ -2818,7 +2886,7 @@ export default {
     if (url.pathname === "/api/collector/state" && request.method === "POST") return handleCollector(request, env);
     if (url.pathname === "/tg/webhook" && request.method === "POST") return handleTelegram(request, env);
     if (url.pathname.startsWith("/api/me")) return handlePersonal(request, env, url);
-    if (url.pathname === "/health") return Response.json({ ok: true, bot_configured: !!env.TG_BOT_TOKEN });
+    if (url.pathname === "/health") return Response.json({ ok: true, bot_configured: !!env.TG_BOT_TOKEN, storage: env.DB ? "d1" : "kv" });
     return new Response("not found", { status: 404 });
   },
 };

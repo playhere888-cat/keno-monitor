@@ -347,3 +347,39 @@ assert.deepEqual(decodeEpisodes("012"), [
 const simKnown = simulateEpisodes([{ losses: 6, end: "w" }], 100, 10000, 1.95, 6);
 assert.equal(simKnown.busts, 1); assert.equal(simKnown.pnl, -6300);
 console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
+
+// ---- D1 資料層 shim：KV 回退回填、墓碑防復活、TTL、list 合併 ----
+{
+  const { _storeForTest } = await import("../worker.js");
+  const rows = new Map();
+  const DB = { prepare(sql) { let args = []; return {
+    bind(...a) { args = a; return this; },
+    async run() {
+      if (sql.startsWith("CREATE")) return {};
+      if (sql.includes("INSERT OR IGNORE")) { if (!rows.has(args[0])) rows.set(args[0], { v: args[1], exp: null }); }
+      else if (sql.includes("VALUES (?, '', -1)")) rows.set(args[0], { v: "", exp: -1 });
+      else rows.set(args[0], { v: args[1], exp: args[2] });
+      return {};
+    },
+    async first() { const r = rows.get(args[0]); return r ? { v: r.v, exp: r.exp } : null; },
+    async all() { const pre = args[0].replace(/%$/, "");
+      return { results: [...rows.entries()].filter(([k]) => k.startsWith(pre))
+        .map(([k, r]) => ({ k, exp: r.exp })) }; },
+  }; } };
+  const kvData = new Map([["me:old", JSON.stringify({ settings: { threshold: 7 } })],
+                          ["state", JSON.stringify({ periods: {} })]]);
+  const KV2 = { async get(k) { return kvData.get(k) ?? null; },
+    async list({ prefix }) { return { keys: [...kvData.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })) }; } };
+  const st = _storeForTest({ DB, KV: KV2 });
+  assert.equal((await st.get("me:old", "json")).settings.threshold, 7, "KV 舊訂閱回退讀取");
+  assert.ok(rows.has("me:old"), "回退後回填 D1");
+  await st.put("me:new", JSON.stringify({ a: 1 }));
+  assert.equal((await st.get("me:new", "json")).a, 1);
+  await st.delete("me:old");
+  assert.equal(await st.get("me:old", "json"), null, "墓碑防 KV 復活");
+  await st.put("tmp", "x", { expirationTtl: -10 });
+  assert.equal(await st.get("tmp"), null, "TTL 過期回 null");
+  const names = (await st.list({ prefix: "me:" })).keys.map(k => k.name);
+  assert.deepEqual(names, ["me:new"], "list 合併且排除墓碑");
+  console.log("D1 STORE TESTS PASS");
+}
