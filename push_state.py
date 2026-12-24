@@ -16,7 +16,6 @@ from notify_channels import load_secrets
 import monitor as mon
 
 DEFAULT_URL = "https://keno-monitor.playhere888.workers.dev"
-HOST = "keno-monitor.playhere888.workers.dev"
 TAIPEI = timezone(timedelta(hours=8))
 LENGTHS = list(range(3, 10))  # 空間版回測連 3–9
 TIME_WINDOWS = [(7, "一週", "week"), (30, "一個月", "month"),
@@ -161,21 +160,13 @@ def _today(rows_by_game, seqs, updated_at):
         games.append({"game": gid, "name": g["name"], "count": count,
                       "firstTime": first, "lastTime": last,
                       "estimated": estimated})
-    stream_stats = {}
     today_seqs = {}
     for st in mon.STREAMS:
-        seq = seqs.get(st["id"], [])
         n = counts.get(st["game"], 0)
-        tseq = seq[-n:] if n else []
-        today_seqs[st["id"]] = tseq
-        ws = mon.window_stats(tseq, st["kind"], max(len(tseq), 1))
-        stream_stats[st["id"]] = {"n": ws["n"], "counts": ws["counts"],
-            "longest_same": ws["longest_same"],
-            "longest_same_val": ws["longest_same_val"],
-            "longest_alt": ws["longest_alt"]}
+        today_seqs[st["id"]] = seqs.get(st["id"], [])[-n:] if n else []
     win = _window(today_seqs, "當日", 0, lambda seq, st: seq)
     return {"date": today.isoformat(), "computedAt": updated_at,
-            "games": games, "streamStats": stream_stats,
+            "games": games, "streamStats": win["streamStats"],
             "streakSame": win["combinedSame"], "streakAlt": win["combinedAlt"]}
 
 def _downsample(curve, points=60):
@@ -288,7 +279,6 @@ def report(obj):
     line = json.dumps(obj)
     print(line)
     try:
-        from datetime import datetime, timezone
         log = Path(__file__).resolve().parent / "push.log"
         with log.open("a", encoding="utf-8") as f:
             f.write(datetime.now(timezone.utc).isoformat() + " " + line + "\n")

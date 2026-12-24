@@ -209,3 +209,11 @@ collector 每 2 分鐘推送原本每次 2 write（state+analysis）+2 list（me
 刷到新期停），頁面 hidden 暫停、回前景立即刷；/api/state 快取改 5 秒。
 最新期號時間欄統一轉台北：希臘 epoch ms、斯洛伐克來源 UTC+4（+4h）。
 sweep 108 PASS、test_worker 倒數案例、test_draw_gate 對齊案例全過。
+
+### 程式清理與優化（2026-12-24）
+- 模擬/解碼、打法清單、管道清單前後端只留一份：`decodeEpisodes`／`simulateEpisodes`
+  直接嵌進 PAGE，函式內不得引用外部變數或宣告具名內部函式（部署打包會壞）。
+- PAGE 是模板字串，正規式反斜線要寫兩個（`\\d`）；少一個不會報錯但會靜默失效，
+  開獎倒數與監測卡名稱曾因此錯誤，test_worker 已加防回歸。
+- 短刷改依各來源上一期「開獎到上線」實際延遲開始，停開超過 30 分鐘的遊戲不驅動。
+- 首頁帶 ETag（沒改版回 304）；/api/analysis 直接轉出已存 JSON 不重新序列化。
