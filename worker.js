@@ -299,6 +299,20 @@ const SECRET_FIELDS = {
   telegram: ["chatId", "botToken"], whatsapp: ["phone", "apikey"],
 };
 
+const CRED_LABEL = { discord: "Discord Webhook 網址", line: "LINE userId 與 channel access token",
+  telegram: "Telegram chat id（bot token 可留空）", whatsapp: "WhatsApp 號碼與 CallMeBot apikey" };
+export function credError(name, cfg = {}) {
+  const missing = SECRET_FIELDS[name].filter(f => !(cfg[f] || "").toString().trim());
+  if (name === "telegram" && missing.includes("chatId"))
+    return "Telegram 還缺 chat id：對 bot 傳 /start 後取得數字 chat id 貼上再儲存";
+  if (missing.length && name !== "telegram")
+    return `${CRED_LABEL[name]}還沒填完整：缺 ${missing.join("、")}，填好再按儲存`;
+  const fmt = { discord: "Discord Webhook 網址格式不對：要 https://discord.com/api/webhooks/數字/英數 這種完整網址，請重新複製貼上",
+    line: "LINE 憑證格式不對：userId 要 U 開頭加 32 位英數、token 至少 20 字，請確認貼的是 Messaging API 的值",
+    telegram: "Telegram 憑證格式不對：chat id 要數字，bot token 要「數字:英數」格式（可留空用共用 bot）",
+    whatsapp: "WhatsApp 憑證格式不對：號碼要含國碼 8–15 位數字、apikey 至少 4 字" };
+  return fmt[name] || `${name} 憑證格式不正確`;
+}
 export function channelConfigured(name, cfg = {}) {
   return VALIDATORS[name] ? VALIDATORS[name](cfg) : false;
 }
@@ -341,8 +355,11 @@ export function mergeChannels(existing = {}, incoming = {}) {
       if (inc[f] === null) delete merged[f];
       else if (typeof inc[f] === "string" && inc[f].trim()) merged[f] = inc[f].trim();
     }
-    if (merged.enabled && !channelConfigured(name, merged))
-      return { error: `${name} 憑證格式不完整或不正確` };
+    // 管道開啟但還沒填憑證 = 待串接，不是錯誤，照常儲存（派送時未串接自動跳過）。
+    // 只有「有填但格式不對/只填一半」才擋下，並講清缺什麼。
+    const typed = SECRET_FIELDS[name].some(f => typeof inc[f] === "string" && inc[f].trim());
+    if (merged.enabled && typed && !channelConfigured(name, merged))
+      return { error: credError(name, merged) };
     out[name] = merged;
   }
   return { channels: out };
@@ -2386,6 +2403,8 @@ function isDirty() {
 function syncSaveBar() {
   const bar = document.getElementById("save-bar");
   if (bar) bar.hidden = !isDirty();
+  const label = document.getElementById("save-bar-label");
+  if (label && typeof saveBarText === "function") label.textContent = saveBarText();
 }
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { "Content-Type": "application/json",
@@ -2441,10 +2460,24 @@ async function ensureProfile() {
 const credsPending = () =>
   Object.values(creds).some(v => String(v || "").trim()) ||
   Object.values(clears).some(Boolean);
+// 管道開啟但還沒串接（沒存過憑證、也還沒貼上）= 待串接：不自動儲存、不跳錯誤，
+// 等使用者慢慢貼好再按儲存。打字/貼上途中絕不被自動儲存重繪打斷。
+const channelWaiting = name => name !== "inapp" && !!draftChannels?.[name] &&
+  !profile?.channels?.[name]?.configured && !clears[name] &&
+  !(CH_FIELDS[name] || []).some(([f]) => String(creds[name + "." + f] || "").trim());
+const anyWaiting = () => CHANNELS.some(channelWaiting);
+const credFocused = () => !!document.activeElement?.dataset?.cred;
+function saveBarText() {
+  if (credsPending()) return "憑證填好按儲存";
+  if (anyWaiting()) return "待串接：貼上憑證後按儲存";
+  return "有變更，自動儲存中…";
+}
 function scheduleAutoSave() {
-  if (!profile || saving || !isDirty() || credsPending()) return;
+  if (!profile || saving || !isDirty() || credsPending() || anyWaiting() || credFocused()) return;
   clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => { if (isDirty() && !credsPending()) saveNotify(true); }, 700);
+  autoSaveTimer = setTimeout(() => {
+    if (isDirty() && !credsPending() && !anyWaiting() && !credFocused()) saveNotify(true);
+  }, 700);
 }
 const CH_LABEL = { inapp: "站內紀錄", discord: "Discord", line: "LINE",
                    telegram: "Telegram", whatsapp: "WhatsApp" };
@@ -2706,8 +2739,8 @@ function renderNotify() {
     "</div></details>");
   // 儲存列：只有未儲存變更時才出現，儲存成功自動收起
   h += '<div class="stickybar" id="save-bar"' + (isDirty() ? "" : " hidden") + '>' +
-    '<span style="font-size:14px;font-weight:700">' +
-    (credsPending() ? "憑證填好按儲存" : "有變更，自動儲存中…") + "</span>" +
+    '<span id="save-bar-label" style="font-size:14px;font-weight:700">' +
+    saveBarText() + "</span>" +
     '<button type="button" class="btn" data-act="save" style="padding:8px 20px">儲存我的通知</button>' +
     '<button type="button" class="btn alt" data-act="discard">還原</button>' +
     "</div>" +
@@ -2735,12 +2768,53 @@ function renderNotify() {
           : "")
       : '<p class="meta">尚無紀錄。達你的門檻時會出現在這裡，延續每期各記一筆直到中斷。</p>'),
     "notify-records");
+  // 重繪不打斷輸入：記住正在打的欄位、內容與游標，重繪後原樣還原焦點
+  const ae = document.activeElement;
+  const focusKey = ae?.dataset?.cred || (ae?.id === "f-cap" ? "f-cap" : null);
+  const focusVal = focusKey ? ae.value : null;
+  const selStart = focusKey ? ae.selectionStart : null;
+  const selEnd = focusKey ? ae.selectionEnd : null;
   el.innerHTML = h;
+  if (focusKey) {
+    const t = focusKey === "f-cap" ? document.getElementById("f-cap")
+      : document.querySelector('[data-cred="' + focusKey + '"]');
+    if (t) { t.value = focusVal; t.focus({ preventScroll: true });
+      try { t.setSelectionRange(selStart, selEnd); } catch {} }
+  }
   scheduleAutoSave();
   loadLineQuota();
 }
+const CLIENT_VALIDATORS = {
+  discord: c => /^https:\\/\\/(discord\.com|discordapp\.com)\\/api\\/webhooks\\/\\d+\\/[\\w-]+$/.test(c.webhook || ""),
+  line: c => /^U[0-9a-f]{32}$/.test(c.userId || "") && (c.token || "").length >= 20,
+  telegram: c => /^-?\\d+$/.test(String(c.chatId || "")) &&
+    (!c.botToken || /^\\d+:[\\w-]{30,}$/.test(c.botToken)),
+  whatsapp: c => /^\\+?\\d{8,15}$/.test(c.phone || "") && (c.apikey || "").length >= 4,
+};
+function typedCredError() {
+  for (const name of CHANNELS) {
+    if (name === "inapp" || !draftChannels[name] || clears[name]) continue;
+    const typed = {}, any = (CH_FIELDS[name] || []).some(([f]) => {
+      typed[f] = String(creds[name + "." + f] || "").trim(); return typed[f];
+    });
+    if (!any) continue; // 還沒填 = 待串接，不算錯誤
+    const merged = { ...typed };
+    if (!CLIENT_VALIDATORS[name](merged) && !profile.channels[name]?.configured)
+      return name === "discord"
+        ? "Discord Webhook 網址格式不對：要 https://discord.com/api/webhooks/數字/英數 的完整網址，請重新複製貼上再儲存"
+        : CH_LABEL[name] + " 憑證還沒填完整或格式不對，填好再按儲存（串接說明有格式範例）";
+    if (!CLIENT_VALIDATORS[name](merged) && profile.channels[name]?.configured &&
+        (CH_FIELDS[name] || []).every(([f]) => typed[f]))
+      return CH_LABEL[name] + " 新憑證格式不對，請確認完整貼上再儲存（留空 = 不變更已存憑證）";
+  }
+  return "";
+}
 async function saveNotify(auto = false) {
   if (saving || !draft) return;
+  if (!auto) {
+    const err = typedCredError();
+    if (err) { setNotifyMsg(""); setNotifyErr(err); syncSaveBar(); return; }
+  }
   saving = true; clearTimeout(autoSaveTimer);
   draft.dailyCap = Number($("f-cap")?.value) || draft.dailyCap;
   const sent = JSON.stringify({ d: draft, c: draftChannels });
@@ -2763,7 +2837,9 @@ async function saveNotify(auto = false) {
       creds = cur.creds; clears = cur.clears; savedSnapshot = snap;
     }
     setNotifyErr("");
+    const waiting = CHANNELS.filter(channelWaiting).map(n => CH_LABEL[n]);
     setNotifyMsg(auto ? "已自動儲存 ✓"
+      : waiting.length ? "已儲存 ✓ " + waiting.join("、") + " 待串接：貼上憑證按儲存後才會送到那裡"
       : draft.enabled ? "已儲存 ✓ 達門檻會送到已串接的管道"
       : "已儲存 ✓ 個人通知目前關閉", auto ? 1600 : 3500);
   } else {
@@ -2965,6 +3041,15 @@ document.addEventListener("click", async e => {
   if (ds.clear) { clears[ds.clear] = true; return renderNotify(); }
   if (ds.test) {
     const name = ds.test;
+    if (name !== "inapp" && !profile.channels[name]?.configured) {
+      const typedAny = (CH_FIELDS[name] || []).some(([f]) =>
+        String(creds[name + "." + f] || "").trim());
+      setNotifyMsg("");
+      setNotifyErr(typedAny
+        ? CH_LABEL[name] + " 憑證還沒儲存：先按「儲存我的通知」，存好再送測試"
+        : CH_LABEL[name] + " 還沒串接：先貼上憑證按儲存，再送測試");
+      syncSaveBar(); return;
+    }
     setNotifyMsg("測試 " + name + " 中…"); setNotifyErr(""); renderNotify();
     const { status, body } = await api("/api/me/test",
       { method: "POST", body: JSON.stringify({ channel: name }) });
@@ -3019,7 +3104,9 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("input", e => {
   const t = e.target;
-  if (t.dataset.cred) { creds[t.dataset.cred] = t.value; syncSaveBar(); }
+  if (t.dataset.cred) { creds[t.dataset.cred] = t.value;
+    if (notifyErr) { setNotifyErr(""); document.querySelector(".toast.err")?.remove(); }
+    syncSaveBar(); }
   if (t.id === "f-cap" && draft) { draft.dailyCap = Number(t.value) || draft.dailyCap; syncSaveBar(); scheduleAutoSave(); }
   if (t.dataset.sim) {
     simSel[t.dataset.sim] = t.value;

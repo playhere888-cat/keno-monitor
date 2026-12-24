@@ -320,8 +320,36 @@ for (const width of WIDTHS) {
   ok(bs.barHidden, `[${width}] 改回連7自動儲存收起`);
   await clickText(page, "策略訊號"); await clickText(page, "倍投≤3手");
   await page.locator('button[data-channel="discord"]').click(); await page.waitForTimeout(150);
-  await page.fill("#cred-discord-webhook",
-    "https://discord.com/api/webhooks/123456789/sweep-token_xyz");
+  // 迴歸（2026-12-24 截圖「無法輸入」）：開啟未填=待串接，等超過自動儲存時間不得跳儲存失敗
+  await page.waitForTimeout(1800);
+  let credState = await page.evaluate(() => ({
+    text: document.getElementById("view-notify").innerText,
+    label: document.getElementById("save-bar-label")?.textContent || "" }));
+  ok(!credState.text.includes("儲存失敗") && credState.label.includes("待串接"),
+     `[${width}] 開啟未填憑證不自動儲存不報錯`, credState.label);
+  // 逐字輸入中途停頓：內容與焦點不被重繪清空
+  await page.locator("#cred-discord-webhook").click();
+  await page.keyboard.type("https://discord.com/api/webhooks/123", { delay: 30 });
+  await page.waitForTimeout(1800);
+  credState = await page.evaluate(() => ({
+    val: document.getElementById("cred-discord-webhook").value,
+    focused: document.activeElement?.id === "cred-discord-webhook",
+    text: document.getElementById("view-notify").innerText }));
+  ok(credState.val === "https://discord.com/api/webhooks/123" && credState.focused &&
+     !credState.text.includes("儲存失敗"),
+     `[${width}] 逐字輸入停頓不被清空/失焦`, JSON.stringify(credState.val));
+  // 貼上完整 webhook（全選後貼上模擬）
+  await page.keyboard.press("Control+A");
+  await page.evaluate(() => navigator.clipboard.writeText(
+    "https://discord.com/api/webhooks/123456789/sweep-token_xyz")).catch(() => {});
+  await page.keyboard.press("Control+V"); await page.waitForTimeout(300);
+  credState = await page.evaluate(() => ({
+    val: document.getElementById("cred-discord-webhook").value }));
+  if (!credState.val.includes("sweep-token_xyz"))
+    await page.fill("#cred-discord-webhook",
+      "https://discord.com/api/webhooks/123456789/sweep-token_xyz");
+  ok((await page.inputValue("#cred-discord-webhook")).includes("sweep-token_xyz"),
+     `[${width}] 貼上完整 webhook 保留`);
   await clickText(page, "儲存我的通知"); await page.waitForTimeout(400);
   ok((await page.locator("#view-notify").innerText()).includes("已儲存"), `[${width}] 儲存設定`);
   bs = await barState();
@@ -336,6 +364,30 @@ for (const width of WIDTHS) {
   await page.locator('button[data-test="discord"]').click(); await page.waitForTimeout(400);
   ok((await page.locator("#view-notify").innerText()).includes("30 秒"),
      `[${width}] 測試限流 30 秒`);
+  // 全部管道逐欄（使用者「全部的都改」）：開啟未填不報錯、逐字輸入停頓不清空不失焦
+  for (const [ch, fields] of [["line", ["userId", "token"]],
+      ["telegram", ["botToken", "chatId"]], ["whatsapp", ["phone", "apikey"]]]) {
+    await page.locator('button[data-channel="' + ch + '"]').click();
+    await page.waitForTimeout(1800);
+    let st = await page.evaluate(() => document.getElementById("view-notify").innerText);
+    ok(!st.includes("儲存失敗"), `[${width}] ${ch} 開啟未填不報錯`);
+    for (const f of fields) {
+      const sel = "#cred-" + ch + "-" + f;
+      await page.locator(sel).click();
+      await page.keyboard.type("partial-" + f, { delay: 20 });
+      await page.waitForTimeout(1500);
+      const got = await page.evaluate(id => ({
+        val: document.getElementById(id).value,
+        focused: document.activeElement?.id === id,
+        err: document.getElementById("view-notify").innerText.includes("儲存失敗") }),
+        "cred-" + ch + "-" + f);
+      ok(got.val === "partial-" + f && got.focused && !got.err,
+         `[${width}] ${ch}.${f} 逐字輸入停頓保留`, JSON.stringify(got));
+      await page.fill(sel, "");
+    }
+    await page.locator('button[data-channel="' + ch + '"]').click();
+    await page.waitForTimeout(1600);
+  }
   await page.locator('button[data-test="inapp"]').click(); await page.waitForTimeout(900);
   const notifyText = await page.locator("#view-notify").innerText();
   ok(notifyText.includes("站內紀錄") && !notifyText.includes("站內／Muse 聊天") &&

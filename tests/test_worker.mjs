@@ -96,6 +96,15 @@ assert.ok(bad.error, "格式錯誤應擋下");
 const kept = mergeChannels({ discord: { enabled: true, webhook } },
   { discord: { enabled: true, webhook: "" } });
 assert.equal(kept.channels.discord.webhook, webhook);   // 空字串保留原值
+// 開啟但未填憑證 = 待串接，不是錯誤（2026-12-24 使用者截圖：自動儲存跳儲存失敗）
+const waiting = mergeChannels({}, { discord: { enabled: true, webhook: "" },
+  line: { enabled: true, userId: "", token: "" },
+  telegram: { enabled: true, chatId: "", botToken: "" },
+  whatsapp: { enabled: true, phone: "", apikey: "" } });
+assert.ok(!waiting.error && waiting.channels.discord.enabled, "待串接應照常儲存不報錯");
+const partial = mergeChannels({}, { line: { enabled: true, userId: "U"+"a".repeat(32), token: "" } });
+assert.ok(/缺 token/.test(partial.error), "只填一半要講清缺什麼: " + partial.error);
+assert.ok(/完整網址/.test(bad.error), "格式錯要講清正確格式: " + bad.error);
 
 // ---- 個人 API CRUD + 隔離 + 測試限流（假 KV、stub fetch）----
 const store = new Map();
