@@ -1196,8 +1196,8 @@ const PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <title>彩球監測通知站</title>
 <meta name="description" content="16 種大小單雙 streak 即時監控、統計、回測策略模擬，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
 <style>
-:root{color-scheme:light dark;--bg:#f3f6fb;--surface:#fff;--surface-alt:#eef2f8;--text:#152238;--dim:#64748f;--border:#e1e8f2;--accent:#1d5fd6;--on-accent:#fff;--radius:16px;--good:#0e8a5f;--bad:#d92d20;--big:#d92d20;--small:#2563eb;--odd:#b54708;--even:#7c3aed;--alert:#d92d20;--alert-bg:#fef1f0;--ball:#1d2a3d;--ball-text:#fff}
-@media(prefers-color-scheme:dark){:root{--bg:#0d1420;--surface:#16202f;--surface-alt:#1d2a3d;--text:#eaf0f8;--dim:#93a5bc;--border:#263449;--accent:#4d8dff;--good:#2fbf8f;--bad:#ff5a4e;--big:#ff5a4e;--small:#5b9bff;--odd:#ffb224;--even:#b78cff;--alert:#ff3b30;--alert-bg:#2b1416;--ball:#e8eef6;--ball-text:#131c28}}
+:root{color-scheme:light dark;--bg:#f3f6fb;--surface:#fff;--surface-alt:#eef2f8;--text:#152238;--dim:#64748f;--border:#e1e8f2;--accent:#1d5fd6;--on-accent:#fff;--radius:16px;--good:#0e8a5f;--bad:#d92d20;--big:#1e4f9c;--small:#0e8a5f;--odd:#1e4f9c;--even:#0e8a5f;--alert:#d92d20;--alert-bg:#fef1f0;--ball:#1d2a3d;--ball-text:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1420;--surface:#16202f;--surface-alt:#1d2a3d;--text:#eaf0f8;--dim:#93a5bc;--border:#263449;--accent:#4d8dff;--good:#2fbf8f;--bad:#ff5a4e;--big:#5b9bff;--small:#2fbf8f;--odd:#5b9bff;--even:#2fbf8f;--alert:#ff3b30;--alert-bg:#2b1416;--ball:#e8eef6;--ball-text:#131c28}}
 *{box-sizing:border-box}body{font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;font-variant-numeric:tabular-nums}
 main{max-width:1024px;margin:auto;padding:0 16px 48px}
 button,select,summary,input:not([type=checkbox]){min-height:36px}
@@ -1212,11 +1212,11 @@ button{font:inherit;cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .warncard{margin-top:12px;border-radius:var(--radius);background:var(--alert-bg);padding:8px 12px;font-size:13px;line-height:1.7}
 .warncard b{color:var(--alert);font-weight:900;margin-right:4px}
 .warncard button{background:none;border:0;font-weight:700;text-decoration:underline;text-underline-offset:2px;color:var(--text);padding:0;min-height:0}
-.tabs{position:sticky;top:8px;z-index:20;margin-top:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;border-radius:var(--radius);background:var(--bg);padding:4px}
+.tabs{position:sticky;top:8px;z-index:20;margin-top:12px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;border-radius:var(--radius);background:var(--bg);padding:4px}
 .tabs button{border:0;border-radius:999px;padding:8px 8px;font-size:14px;font-weight:700;background:var(--surface);color:var(--dim);box-shadow:0 1px 2px rgba(0,0,0,.06);white-space:nowrap}
 .tabs button.on{background:var(--text);color:var(--bg)}
-.card{margin-top:16px;border-radius:var(--radius);background:var(--surface);padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
-@media(min-width:640px){.card{padding:20px}}
+.card{margin-top:12px;border-radius:var(--radius);background:var(--surface);padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
+@media(min-width:640px){.card{padding:16px 20px}}
 .card>h2{font-size:16px;font-weight:900;margin:0}
 .card>h2 .sub{display:block;font-size:14px;font-weight:400;color:var(--dim)}
 @media(min-width:640px){.card>h2 .sub{display:inline;margin-left:8px}}
@@ -1227,6 +1227,10 @@ button{font:inherit;cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .kpi .v{margin-top:4px;font-size:20px;font-weight:900;line-height:1.25;overflow-wrap:anywhere}
 @media(min-width:640px){.kpi .v{font-size:24px}}
 .kpi .n{margin-top:6px;font-size:12px;line-height:1.45;color:var(--dim)}
+.kpistrip{margin-top:12px;display:flex;flex-wrap:wrap;gap:4px 12px;border-radius:var(--radius);background:var(--surface);padding:8px 14px;box-shadow:0 1px 3px rgba(0,0,0,.07);font-size:12px;color:var(--dim)}
+.kpistrip b{color:var(--text);font-size:14px;font-weight:900}
+.kpistrip .hot{color:var(--alert)}
+.sec-head{margin:4px 0 0;font-size:13px;font-weight:900;letter-spacing:.04em;color:var(--accent)}
 .seg{display:flex;flex-wrap:wrap;gap:6px}
 .seg button,.chip{border:0;border-radius:999px;padding:6px 14px;font-size:14px;font-weight:700;background:var(--surface-alt);color:var(--dim)}
 .seg button.on,.chip.on{background:var(--text);color:var(--bg)}
@@ -1250,7 +1254,7 @@ tr.sel{background:var(--surface-alt)}tr.clickable{cursor:pointer}
 .meta{color:var(--dim);font-size:13px;line-height:1.65}
 .small{font-size:12px;color:var(--dim);line-height:1.65}
 .badge{display:inline-block;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:700;color:#fff;vertical-align:middle;margin-left:8px}
-.badge.alert{background:var(--alert)}.badge.near{background:var(--odd)}.badge.strat{background:var(--accent);color:var(--on-accent)}.badge.dim{background:var(--surface-alt);color:var(--dim)}
+.badge.alert{background:var(--alert)}.badge.near{background:var(--accent)}.badge.strat{background:var(--accent);color:var(--on-accent)}.badge.dim{background:var(--surface-alt);color:var(--dim)}
 ul.rows{list-style:none;margin:8px 0 0;padding:0}
 ul.rows>li{padding:10px 0;border-top:1px solid var(--border)}
 ul.rows>li:first-child{border-top:0}
@@ -1304,7 +1308,7 @@ h2.big{margin-top:32px;font-size:18px;font-weight:900}
 .center{text-align:center;padding:64px 0;color:var(--dim)}
 </style></head><body><main>
 <div class="head">
-<p id="head-sub">16 種大小單雙 · 通知門檻每人可在通知設定自訂 · 後台開獎後即時刷新（本頁平常 60 秒、開獎時 5 秒）· 時間皆台北時間</p>
+<p id="head-sub">16 種大小單雙 · 開獎後即時刷新 · 台北時間</p>
 <div class="right"><span class="status" id="head-status" role="status"></span>
 <button type="button" class="btn" id="btn-refresh">立即刷新</button></div>
 </div>
@@ -1369,7 +1373,7 @@ function ball(v, size) {
   return '<span class="ball ' + (size || "") + '" style="background:' + valueColor(v) + '">' + esc(v || "和") + "</span>";
 }
 function progress(v, max, alert, warn) {
-  const color = alert ? "var(--alert)" : warn ? "var(--odd)" : "var(--accent)";
+  const color = alert ? "var(--alert)" : "var(--accent)";
   return '<div class="progress" aria-hidden="true"><i style="width:' +
     Math.min(100, max ? v / max * 100 : 0) + "%;background:" + color + '"></i></div>';
 }
@@ -1621,18 +1625,12 @@ function renderLive() {
   const alerting = ranked.filter(s => s.alert);
   const near = displayed.filter(s => !s.alert && notifyEnabled(s.id) && s.best >= NEAR);
   const top = displayed[0];
-  const kpiHtml = '<div class="kpis">' +
-    kpi("通知中（連" + TH + "+）", alerting.length + " 種",
-        alerting.length ? alerting.map(s => s.name + " " + s.length + "期").join("、") : "目前沒有",
-        alerting.length ? "var(--alert)" : null) +
-    kpi("接近 " + TH + " 期警示（≥" + NEAR + "）", near.length + " 種",
-        near.length ? near.map(s => s.name + " " + s.best + "期").join("、") : "目前沒有",
-        near.length ? "var(--bad)" : null) +
-    kpi("目前最長 streak", top ? top.best + " 期" : "—",
-        top ? top.name + " " + (top.same >= top.alt ? "連續" + (top.last || "和") : "連續交替")
-            : "目前沒有設為顯示的種別") +
-    kpi("資料更新", S.updated_at ? fmtTime(S.updated_at) : "—", "開獎後即時刷新 · 平常 60 秒") +
-    "</div>";
+  const kpiHtml = '<div class="kpistrip" id="kpi-strip">' +
+    '<span>通知中 <b class="' + (alerting.length ? "hot" : "") + '">' + alerting.length + " 種</b></span>" +
+    '<span>接近' + TH + '期 <b>' + near.length + " 種</b></span>" +
+    '<span>最長 <b>' + (top ? top.best + " 期" : "—") + "</b>" +
+    (top ? " " + esc(top.name) : "") + "</span>" +
+    '<span class="ml-auto">更新 <b>' + (S.updated_at ? fmtTime(S.updated_at) : "—") + "</b></span></div>";
   // 策略訊號卡
   const stratN = cfg.strategyN, variantLabel =
     (VARIANTS.find(([v]) => v === cfg.strategyVariant) || [])[1] || "";
@@ -1654,7 +1652,7 @@ function renderLive() {
           : sig.hand === 1 ? "進場押" + sig.direction
           : "追打第 " + sig.hand + "/" + sig.cap + " 手押" + sig.direction) + "</span></li>";
     }).join("") + "</ul>";
-  const sigCard = card("策略訊號", "連 " + stratN + " 期押反邊進場 · " + variantLabel, sigBody);
+  const sigCard = signals.length ? card("策略訊號", "連 " + stratN + " 期押反邊進場 · " + variantLabel, sigBody) : "";
   // 5 遊戲最新期號
   const gamesBody = '<ul class="rows">' + GAMES.map(g => {
     const l = latestOf(g.id), err = (S.errors || {})[g.id];
@@ -1699,11 +1697,11 @@ function renderLive() {
         " 期 · 連續交替 " + s.alt + ' 期</p><div style="margin-top:6px">' +
         progress(s.best, TH, s.alert, warn) + "</div></div>" +
         '<span style="flex:none;font-size:18px;font-weight:900' +
-        (s.alert ? ";color:var(--alert)" : warn ? ";color:var(--odd)" : "") + '">' + s.best +
+        (s.alert ? ";color:var(--alert)" : "") + '">' + s.best +
         '<span style="font-size:14px;font-weight:400;color:var(--dim)">/' + TH + "</span></span></li>";
     }).join("") + "</ul>";
   const rankCard = card(displayed.length + " 種目前 streak",
-            "依最長排序 · 紅色通知中 · 橘色接近警示 · 只通知/都不不顯示", rankBody, "streak-rank");
+            "依最長排序 · 連 " + TH + " 期以上紅色警示", rankBody, "streak-rank");
   // 16 種目前 streak 移到最上面（使用者 2026-12-24 定版）：第一眼看到，KPI/策略/期號在後。
   let h = rankCard + kpiHtml + sigCard + gamesCard;
   // 監測卡摺疊
@@ -1817,7 +1815,7 @@ function renderMonitor() {
     if (!list.length) {
       h += '<p class="meta" style="margin-top:12px">本遊戲的種別已設為只通知或都不，不顯示卡片（到通知設定可改）。</p>';
     } else {
-      const open = monitorFilter !== "all" || list.some(s => s.alert);
+      const open = monitorFilter !== "all";
       h += '<details style="margin-top:12px" data-d="' + g.id + '"' + (open ? " open" : "") +
         '><summary class="meta" style="font-weight:700">' + list.length +
         " 種卡片（目前連續、近 100／300 期、路單）</summary>" +
@@ -2550,12 +2548,13 @@ function renderNotify() {
       esc(g.name) + "</span>" + chips + "</div>";
   }).join("");
   let h = card("我的通知", "這台裝置的設定，別人看不到也改不了",
-    '<p class="small" style="margin-top:4px">不用帳號，打開直接改，設定自動儲存在這台裝置。通知在哪收到：站內紀錄在這頁下方看，開啟「手機跳通知」後鎖屏也會跳；Discord／LINE／Telegram／WhatsApp 串你自己的，手機跳通知。憑證只存在伺服器、畫面遮罩，不要把憑證貼到聊天或公開處。</p>' +
+    '<p class="small" style="margin-top:4px">不用帳號，打開直接改、自動儲存。憑證只存在伺服器並遮罩，不要貼到聊天或公開處。</p>' +
     '<div style="margin-top:12px;display:grid;gap:16px">' +
+    '<p class="sec-head">① 門檻與模式</p>' +
     '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
     '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知門檻（連續幾期）</p>' +
     seg("我的通知門檻期數", [3,4,5,6,7,8,9,10,11,12].map(x => [x, "連 " + x + " 期"]), d.threshold, "threshold") + "</div>" +
-    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">接近警示（幾期起標橘色）</p>' +
+    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">接近警示（幾期起標示）</p>' +
     seg("接近警示期數",
         Array.from({ length: Math.max(1, d.threshold - 2) }, (_, i) => i + 2)
           .map(x => [x, "≥" + x + " 期"]),
@@ -2580,6 +2579,7 @@ function renderNotify() {
     '<input id="f-cap" type="number" min="1" max="200" value="' + d.dailyCap + '" style="width:110px">' +
     chip("達門檻後每期都通知", d.continueNotify ? "延續每期" : "只首次觸發",
          d.continueNotify, "toggle", "continueNotify") + "</div>" +
+    '<p class="sec-head">② 種別</p>' +
     '<div><div class="flex" style="margin-bottom:6px"><p style="margin:0;font-size:14px;font-weight:700">要通知的彩球（' +
     notifyIds.length + '/16 種）</p>' +
     '<button type="button" class="chip" data-act="streams-all" aria-label="我的通知種別全部選取">全部</button>' +
@@ -2589,7 +2589,8 @@ function renderNotify() {
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有選任何種別：你不會收到任何通知。</p>' : "") +
     "</div>" +
     '<div style="border-top:1px solid var(--border);padding-top:12px;display:grid;gap:10px">' +
-    '<p style="margin:0;font-size:14px;font-weight:700">接收管道（選在哪收到；改了設定下方會出現儲存列）</p>' +
+    '<p class="sec-head">③ 接收管道</p>' +
+    '<p style="margin:0;font-size:14px;font-weight:700">選在哪收到（改了設定下方會出現儲存列）</p>' +
     CHANNELS.map(channelCard).join("") +
     (Object.values(draftChannels).every(v => !v)
       ? '<p style="font-size:14px;color:var(--alert)">沒有開啟任何接收管道：達門檻也不會送到任何地方（紀錄仍會保留供查詢）。</p>' : "") +
@@ -2805,8 +2806,8 @@ async function load(manual, pending) {
     $("head-status").textContent = S.updated_at
       ? "更新於 " + fmtTime(S.updated_at) + "（台北）" + (stale ? " · 資料可能中斷" : "")
       : "尚無資料（推送未接通）";
-    $("head-sub").textContent = "16 種大小單雙 · 通知門檻每人可在通知設定自訂（目前連 " +
-      mySettings().threshold + " 期）· 後台開獎後即時刷新（本頁平常 60 秒、開獎時 5 秒）· 時間皆台北時間";
+    $("head-sub").textContent = "16 種大小單雙 · 門檻連 " + mySettings().threshold +
+      " 期 · 開獎後即時刷新 · 台北時間";
     renderLive();
     if (tab === "stats") renderStats();
   } catch (e) {

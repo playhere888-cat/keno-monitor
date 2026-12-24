@@ -71,7 +71,7 @@ function makeState() {
     todayStats[id] = winStat(200, kind[0], kind[1]);
   }
   return { v: 2, updated_at: new Date().toISOString(), periods, latest,
-    errors: {}, coverage, streams,
+    errors: {}, coverage, streams, backtest: {},
     today: { date: "2026-12-23", computedAt: new Date().toISOString(),
       games: ["oregon","taiwan","greece","canada_w","slovakia"].map(g =>
         ({ game: g, name: g, count: 200, firstTime: "00:00", lastTime: "22:56",
@@ -134,7 +134,7 @@ function makeEnv(withData) {
     async list({ prefix }) { return { keys: [...store.keys()]
       .filter(k => k.startsWith(prefix)).map(name => ({ name })) }; },
   };
-  return { KV };
+  return { KV, COLLECTOR_TOKEN: "sweep-token" };
 }
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, opts) => {
@@ -207,13 +207,16 @@ for (const width of WIDTHS) {
     const cards = [...document.querySelectorAll("#view-live .card")];
     const byTitle = t => cards.find(c => c.querySelector("h2")?.textContent.includes(t));
     return { rank: top(document.querySelector("#streak-rank")),
-      kpis: top(document.querySelector("#view-live .kpis")),
+      kpis: top(document.querySelector("#kpi-strip")),
       sig: top(byTitle("策略訊號")), games: top(byTitle("5 遊戲最新期號")),
       first: document.querySelector("#view-live")?.firstElementChild?.id || "" };
   });
   ok(rankPos.first === "streak-rank" && rankPos.rank < rankPos.kpis &&
-     rankPos.rank < rankPos.sig && rankPos.rank < rankPos.games,
-     `[${width}] 16 種目前 streak 在最上面`, JSON.stringify(rankPos));
+     (rankPos.sig === null || rankPos.rank < rankPos.sig) && rankPos.rank < rankPos.games,
+     `[${width}] 16 種目前 streak 在最上面、KPI 一行在後`, JSON.stringify(rankPos));
+  const stripH = await page.evaluate(() =>
+    document.querySelector("#kpi-strip")?.getBoundingClientRect().height || 999);
+  ok(stripH < 90, `[${width}] KPI 縮成一行條`, String(stripH));
   await checkPage(page, width, "即時監控");
   await clickText(page, "立即刷新");
   ok((await page.locator("#head-status").innerText()).includes("更新於"), `[${width}] 立即刷新`);
@@ -228,6 +231,10 @@ for (const width of WIDTHS) {
   ok(cd.sub.includes("開獎後即時刷新") && cd.liveText.includes("下期開獎倒數"),
      `[${width}] 倒數刷新文案`);
   // 監測卡 + 篩選
+  const monClosed = await page.evaluate(() =>
+    [...document.querySelectorAll("#monitor-body details[data-d]")]
+      .filter(d => !["records","rules"].includes(d.dataset.d)).every(d => !d.open));
+  ok(monClosed, `[${width}] 監測卡預設收合`);
   await page.locator("#monitor-details > summary").click(); await page.waitForTimeout(150);
   ok((await page.locator("#monitor-body").innerText()).includes("判定與來源"),
      `[${width}] 監測卡展開`);
@@ -252,9 +259,6 @@ for (const width of WIDTHS) {
   await clickText(page, "依期間"); await clickText(page, "一週"); await clickText(page, "半年");
   await clickText(page, "連續交替"); await clickText(page, "連續一樣");
   await page.locator('button[data-btlen="7"]').first().click(); await page.waitForTimeout(150);
-  await page.locator('#analysis-backtest svg circle[data-btlen="6"]').click(); await page.waitForTimeout(150);
-  ok((await page.locator("#view-analysis").innerText()).includes("目前連 6 期"),
-     `[${width}] 點圖上的點切換期數`);
   // 策略切換
   await clickText(page, "賠率 2.00"); await clickText(page, "倍投≤6手"); await clickText(page, "連9");
   // 模擬輸入
@@ -267,7 +271,9 @@ for (const width of WIDTHS) {
   // 通知設定：首次打開免建立（無帳號入口）→直接設定→自動儲存→測試→備份→取消
   await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(700);
   const firstNotify = await page.locator("#view-notify").innerText();
-  ok(firstNotify.includes("通知門檻（連續幾期）") &&
+  ok(firstNotify.includes("① 門檻與模式") && firstNotify.includes("② 種別") &&
+     firstNotify.includes("③ 接收管道") &&
+     firstNotify.includes("通知門檻（連續幾期）") &&
      !firstNotify.includes("建立我的通知") && !firstNotify.includes("個人碼") &&
      !firstNotify.includes("找回"),
      `[${width}] 首次打開免建立直接設定、無帳號入口`);
