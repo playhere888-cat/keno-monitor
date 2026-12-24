@@ -256,6 +256,18 @@ try {
   // 健康檢查端點
   const health = await (await worker.fetch(req("/api/health-check", "GET"), env)).json();
   assert.ok(health.pass >= 5 && health.checks.some(c => c.id === "classify"));
+  // 單一來源停更 >30 分鐘：健康檢查該彩種 warn（不是 pass 掩蓋）
+  await worker.fetch(new Request("https://x/api/collector/state", {
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR,
+      "Content-Type": "application/json" },
+    body: JSON.stringify({ ...gzState2, updated_at: new Date().toISOString(),
+      latest: { greece: { period: "1", time: String(Date.now() - 3600e3),
+        numbers: Array.from({ length: 20 }, (_, i) => i + 1), super: 1 } } }),
+  }), env);
+  const health2 = await (await worker.fetch(req("/api/health-check", "GET"), env)).json();
+  const greeceCheck = health2.checks.find(c => c.id === "data-greece");
+  assert.equal(greeceCheck.status, "warn", "停更彩種應 warn");
+  assert.ok(greeceCheck.detail.includes("停更"), "停更分鐘數應揭露");
   // inapp 測試 + 紀錄
   const inappTest = await worker.fetch(req("/api/me/test", "POST", a.code,
     { channel: "inapp" }), env);

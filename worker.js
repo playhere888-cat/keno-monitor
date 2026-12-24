@@ -954,9 +954,28 @@ async function handleHealthCheck(env) {
     const l = state?.latest?.[gid];
     const numsOk = !!l && Array.isArray(l.numbers) && l.numbers.length === 20 &&
       new Set(l.numbers).size === 20 && l.numbers.every(n => n >= 1 && n <= 80);
-    add(`data-${gid}`, `${name} 資料`, numsOk,
-        l ? `最新期號 ${l.period}，號碼${numsOk ? "20 個不重複 1–80" : "異常"}`
-          : "尚無資料（推送未接通）", !l);
+    // 各彩種停更判定：整體 freshness 只看 collector 推送，單一來源停更
+    // （如斯洛伐克 2026-12-24 停 5 小時多）原本仍報 pass，改 warn 揭露。
+    let staleMin = null;
+    if (l?.time) {
+      const nowTpe = new Date(Date.now() + 8 * 3600e3);
+      const nowMin = nowTpe.getUTCHours() * 60 + nowTpe.getUTCMinutes();
+      if (/^\d{10,}$/.test(String(l.time))) {  // 希臘 epoch ms
+        staleMin = Math.round((Date.now() - Number(l.time)) / 60000);
+      } else if (/^\d{1,2}:\d{2}$/.test(String(l.time))) {
+        const [hh, mm] = String(l.time).split(":").map(Number);
+        // 斯洛伐克 time 欄為 UTC+4，轉台北 +4 小時；其餘已是台北時間
+        let latestMin = hh * 60 + mm + (gid === "slovakia" ? 240 : 0);
+        latestMin %= 1440;
+        staleMin = nowMin - latestMin;
+        if (staleMin < 0) staleMin += 1440;
+      }
+    }
+    const stale = staleMin !== null && staleMin > 30;
+    add(`data-${gid}`, `${name} 資料`, numsOk && !stale,
+        l ? `最新期號 ${l.period}，號碼${numsOk ? "20 個不重複 1–80" : "異常"}` +
+            (stale ? `，來源停更約 ${staleMin} 分鐘` : "")
+          : "尚無資料（推送未接通）", !l || (numsOk && stale));
   }
   add("analysis", "分析彙總（回測/策略/模擬）",
       !!(analysis?.windows?.length && analysis?.strategy && analysis?.simulator),
