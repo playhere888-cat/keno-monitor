@@ -538,8 +538,9 @@ async function indexRemove(env, idxKey, key) {
 }
 
 // 對單一訂閱者派送：所有管道同時送，互不等待。
-// 去重：新命中靠 sentKeys；某管道暫時失敗時把該管道的 key 記進 profile.retry，下次推送
-// 只補送那個管道，且只補「目前仍成立」的命中（key 含期號，連續中斷或進下一期就放棄）。
+// 去重：新命中靠 sentKeys；某管道暫時失敗時把完整命中記進 profile.retry，下次推送
+// 只補送那個管道。進下一期/連續中斷也不放棄（2026-12-24 對帳：舊版只補仍成立的
+// 命中，2–5 分鐘後新期一到就丟棄＝漏發）；上限 6 次/60 分鐘，逾期標 failed 留紀錄。
 // 舊資料沒有 retry 欄位，所以上線當下不會重送歷史通知。
 async function dispatchProfile(env, key, state, today) {
   const profile = await store(env).get(key, "json");
@@ -551,6 +552,11 @@ async function dispatchProfile(env, key, state, today) {
   if (!fresh.length && !hadRetry) return { active: true };
   const current = new Map(hadRetry ? evaluatePersonal({ ...profile.settings, dailyCap: 200 },
     state, new Set(), 0).map(h => [h.key, h]) : []);
+  const retryExpired = name => {
+    const r = retry[name];
+    return r && ((r.attempts || 0) >= 6 ||
+      (r.since && Date.now() - r.since > 3600000));
+  };
 
   const send = async (name, cfg, hits, id) => {
     if (name === "inapp") {
@@ -570,7 +576,9 @@ async function dispatchProfile(env, key, state, today) {
   for (const name of CHANNELS) { // inapp 排第一，LINE 備援才等得到它
     const cfg = profile.channels?.[name] || {};
     if (!channelEnabled(name, cfg) || !channelConfigured(name, cfg)) continue;
-    const again = (retry[name]?.keys || []).map(k => current.get(k)).filter(Boolean);
+    const stored = new Map((retry[name]?.hits || []).map(h => [h.key, h]));
+    const again = retryExpired(name) ? []
+      : (retry[name]?.keys || []).map(k => stored.get(k) || current.get(k)).filter(Boolean);
     const sentCh = new Set(profile.sentByChannel?.[name] || []);
     const pending = fresh.filter(h => !sentCh.has(h.key));
     if (again.length) {
@@ -587,6 +595,8 @@ async function dispatchProfile(env, key, state, today) {
     jobs.push({ name, hits: pending, id, res });
   }
   if (!jobs.length && !hadRetry) return { active: true };
+  // retry 逾期/次數用完：清掉並在紀錄標 failed，不無限重送也不無聲消失
+  const expiredNames = CHANNELS.filter(n => retry[n] && retryExpired(n));
   for (const job of jobs) job.res = await job.res;
 
   // 送出期間使用者可能改了設定或取消訂閱：重讀後只併入派送欄位，不覆蓋設定、不復活已刪除
@@ -605,7 +615,14 @@ async function dispatchProfile(env, key, state, today) {
     if (res.retry && (name === "inapp" || !res.ok)) {
       live.retry = live.retry || {};
       const other = live.retry[name];
-      live.retry[name] = other ? { id: crypto.randomUUID(), keys: [...other.keys, ...keys] } : { id, keys };
+      const prevRetry = retry[name] || {};
+      live.retry[name] = {
+        id: other ? crypto.randomUUID() : id,
+        keys: [...new Set([...(other?.keys || []), ...keys])],
+        hits: [...(other?.hits || []), ...hits.filter(h => !(other?.keys || []).includes(h.key))],
+        attempts: again ? (prevRetry.attempts || 0) + 1 : (other?.attempts || 0),
+        since: prevRetry.since || other?.since || Date.now(),
+      };
     }
     if (name !== "inapp" && res.result !== "saved" && live.channels?.[name])
       live.channels[name].status = { ok: res.ok, error: res.ok ? null : (res.error || "send_failed"), at };
@@ -622,8 +639,17 @@ async function dispatchProfile(env, key, state, today) {
     })), ...live.deliveries].slice(0, 50);
     if (firsts.some(j => j.res.ok)) { live.countDate = today; live.count = count + fresh.length; }
   }
+  for (const name of expiredNames) {
+    for (const d of live.deliveries)
+      if ((retry[name].keys || []).some(k => k.endsWith("|" + d.period)) &&
+          d.results?.[name] === "failed")
+        d.results = { ...d.results, [name]: "failed_expired" };
+    if (live.channels?.[name])
+      live.channels[name].status = { ok: false, error: "retry_expired", at };
+  }
   await store(env).put(key, JSON.stringify(live));
-  return { active: true, notified: jobs.some(j => j.res.ok) };
+  return { active: true, notified: jobs.some(j => j.res.ok),
+           retryPending: Object.keys(live.retry || {}).length };
 }
 // 訂閱者每 5 人一批同時派送（Workers 同時對外連線上限 6 條，全部一起開會排隊拖到逾時）。
 async function dispatchPersonal(env, state) {
@@ -725,7 +751,9 @@ async function handleCollector(request, env) {
   if (unchanged) {
     if (analysisHash !== prev.analysisHash) // 只補存 hash，避免下次重寫 analysis
       await store(env).put("state", JSON.stringify({ ...prev, analysisHash }));
-    return Response.json({ ok: true, unchanged: true, updated_at: prev.updated_at });
+    // 資料沒變也要跑派送補 retry，否則暫時失敗要等下一期、舊版還會被丟棄
+    const personal = await dispatchPersonal(env, prev);
+    return Response.json({ ok: true, unchanged: true, personal, updated_at: prev.updated_at });
   }
   if (analysisHash) state.analysisHash = analysisHash;
   await store(env).put("state", JSON.stringify(state));
@@ -934,6 +962,24 @@ async function handleHealthCheck(env) {
       !!(analysis?.windows?.length && analysis?.strategy && analysis?.simulator),
       analysis ? `窗口 ${analysis.windows?.length || 0} 個、期數快選 ${analysis.periodWindows?.length || 0} 檔，計算於 ${analysis.computed_at || "未知"}`
                : "分析彙總尚未推送（統計/分析分頁顯示尚無資料）", !analysis);
+  try {
+    const meKeys = await getIndex(env, "idx:me", "me:");
+    let retryPending = 0, pushDevices = 0, failedExpired = 0;
+    for (const k of meKeys) {
+      const prof = await store(env).get(k, "json");
+      if (!prof) continue;
+      retryPending += Object.keys(prof.retry || {}).length;
+      pushDevices += (prof.pushSubs || []).length;
+      failedExpired += (prof.deliveries || []).filter(d =>
+        Object.values(d.results || {}).includes("failed_expired")).length;
+    }
+    add("dispatch", "推播派送/漏發偵測", retryPending === 0,
+        `訂閱者 ${meKeys.length} 人、手機推播裝置 ${pushDevices} 台、` +
+        `待補送管道 ${retryPending} 個、補送逾期失敗 ${failedExpired} 筆`,
+        retryPending > 0);
+  } catch (e) {
+    add("dispatch", "推播派送/漏發偵測", false, `讀取失敗：${String(e).slice(0, 80)}`, true);
+  }
   const counts = { pass: 0, warn: 0, fail: 0 };
   for (const c of checks) counts[c.status]++;
   return Response.json({ ok: true, checkedAt: new Date().toISOString(),

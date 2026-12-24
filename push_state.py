@@ -317,7 +317,7 @@ def main():
     except Exception:
         rows = None
     # 額度優化（2026-12-24）：只在開新期/資料變了才推送。指紋=期號+16種
-    # streak+最新開獎；沒變不推不派送，心跳每 15 分鐘推一次防漏（Worker 端
+    # streak+最新開獎；沒變不推不派送，心跳每 5 分鐘推一次防漏（觸發 Worker 補送暫時失敗的推播）（Worker 端
     # unchanged 也不寫）。analysis 彙總約 30 分鐘附一次。斯洛伐克 2 分鐘一期，
     # 全源正常時幾乎每推必變、即時性不退步；停開/來源故障時段省下空推。
     here = Path(__file__).resolve().parent
@@ -332,7 +332,7 @@ def main():
         meta = {}
     now_ts = time.time()
     unchanged = meta.get("fingerprint") == fingerprint
-    heartbeat_due = now_ts - float(meta.get("last_push_ts") or 0) >= 900
+    heartbeat_due = now_ts - float(meta.get("last_push_ts") or 0) >= 300  # 5 分鐘心跳觸發 Worker 補送 retry
     if unchanged and not heartbeat_due:
         report({"public_push": "skipped_unchanged"})
         return 0

@@ -506,11 +506,24 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     assert.equal(t.prof().retry, undefined);
     await t.push(st("2", "3"));
     assert.equal(t.calls.length, 5, "補送成功後不再送");
-    // 2. 連續已中斷：放棄補送
-    t = setup({ channels: { discord: DISCORD } }, () => [500, {}]);
+    // 2. 連續已中斷/進下一期：仍補送舊命中（2026-12-24 漏發修復，不再丟棄）
+    down = true;
+    t = setup({ channels: { discord: DISCORD } }, h => h === "discord" && down ? [500, {}] : null);
     await t.push(st("2", "1")); const n = t.calls.length;
+    down = false;
     await t.push(st("3", "1", 1));
-    assert.equal(t.calls.length, n); assert.equal(t.prof().retry, undefined);
+    assert.equal(t.calls.length, n + 1, "中斷後仍補送");
+    assert.equal(t.prof().retry, undefined);
+    assert.equal(t.prof().deliveries[0].results.discord, "sent");
+    // 2b. 資料沒變的 collector 推送也要補 retry（心跳觸發）
+    down = true;
+    t = setup({ channels: { discord: DISCORD } }, h => h === "discord" && down ? [500, {}] : null);
+    await t.push(st("2", "1")); const n2 = t.calls.length;
+    down = false;
+    const hb = await t.push(st("2", "1")); // 同 state = unchanged
+    assert.equal(hb.unchanged, true);
+    assert.equal(t.calls.length, n2 + 1, "unchanged 心跳補送 retry");
+    assert.equal(t.prof().retry, undefined);
     // 3. 上線前的歷史（無 retry 欄位）不重送
     t = setup({ channels: all, sentKeys: ["oregon.sum.size|連續一樣|2"] }, () => null);
     await t.push(st("2", "1")); assert.equal(t.calls.length, 0, "歷史通知不重送");
