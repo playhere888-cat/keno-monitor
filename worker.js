@@ -2514,6 +2514,10 @@ async function refreshPushState() {
     const reg = await navigator.serviceWorker.getRegistration("/");
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     pushState.subscribed = !!sub;
+    // 主畫面 App 與 Safari 是不同身分：這台已有訂閱就綁回目前身分，
+    // 避免測試只寫紀錄、推播送到另一個身分。
+    if (sub && profile) await api("/api/me/push",
+      { method: "POST", body: JSON.stringify({ subscription: sub.toJSON() }) }).catch(() => {});
   } catch {}
 }
 function pwaGuideHtml() {
@@ -2607,7 +2611,7 @@ function channelCard(name) {
     chip(CH_LABEL[name], on ? "開啟" : "關閉", on, "channel", name) +
     '<span style="font-size:12px;font-weight:700;color:' +
     (configured ? "var(--good)" : "var(--dim)") + '">' +
-    (name === "inapp" ? "免串接・只在這頁看，手機不跳"
+    (name === "inapp" ? (pushState.subscribed ? "免串接・手機跳通知已開啟" : "免串接・紀錄在這頁，開啟下方手機跳通知才會跳")
       : configured ? "已串接・手機會跳通知" + (hint ? "（" + esc(hint) + "）" : "") : "待串接・串好手機才會跳") + "</span>" +
     '<button type="button" class="btn alt ml-auto" data-test="' + name +
     '" aria-label="送測試通知到我的 ' + CH_LABEL[name] + '">送一則測試</button></div>';
@@ -3057,7 +3061,7 @@ document.addEventListener("click", async e => {
       setNotifyMsg(name === "inapp"
         ? (body.push?.sent > 0
           ? "測試已送到手機通知（請看手機有沒有跳出來），紀錄也已寫入下方並捲到紀錄給你確認。"
-          : "站內紀錄測試已寫入下方「我的通知紀錄」，已捲到紀錄給你確認。手機沒跳是因為還沒開啟「手機跳通知」（加入主畫面後開啟）。")
+          : "這次只寫入站內紀錄、沒有送手機推播：目前這個身分沒有綁到推播裝置。請從主畫面圖示打開（不要用 Safari 分頁），確認顯示「手機跳通知：已開啟」再測；若顯示尚未開啟，按開啟並允許通知。")
         : CH_LABEL[name] + " 測試已送出，請確認收到。");
       setNotifyErr(""); flashRecord = name === "inapp";
     }
