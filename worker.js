@@ -1185,6 +1185,15 @@ async function handlePersonal(request, env, url) {
     profile.pushSubs = [sub, ...(profile.pushSubs || [])
       .filter(x => x.endpoint !== sub.endpoint)].slice(0, 5);
     await store(env).put(key, JSON.stringify(profile));
+    // 同一裝置只綁目前身分：清掉其他身分上的同一 endpoint，避免重複推/送錯身分
+    for (const otherKey of await getIndex(env, "idx:me", "me:")) {
+      if (otherKey === key) continue;
+      const other = await store(env).get(otherKey, "json");
+      if (other?.pushSubs?.some(x => x.endpoint === sub.endpoint)) {
+        other.pushSubs = other.pushSubs.filter(x => x.endpoint !== sub.endpoint);
+        await store(env).put(otherKey, JSON.stringify(other));
+      }
+    }
     return Response.json({ ok: true, pushSubs: profile.pushSubs.length });
   }
   if (url.pathname === "/api/me/push" && request.method === "DELETE") {
@@ -2485,7 +2494,9 @@ async function ensureProfile() {
         : "通知設定準備失敗，請重試。";
     }
   } catch { startMsg = "通知設定準備失敗，請重試。"; }
-  finally { profileLoading = false; renderNotify(); renderLive(); }
+  finally { profileLoading = false;
+    if (profile) await refreshPushState().catch(() => {});
+    renderNotify(); renderLive(); }
 }
 const credsPending = () =>
   Object.values(creds).some(v => String(v || "").trim()) ||
@@ -2567,10 +2578,17 @@ async function refreshPushState() {
     }
     pushState.subscribed = !!sub;
     // 主畫面 App 與 Safari 是不同身分：這台已有訂閱就綁回目前身分，
-    // 避免測試只寫紀錄、推播送到另一個身分。
-    if (sub && profile) await api("/api/me/push",
-      { method: "POST", body: JSON.stringify({ subscription: sub.toJSON() }) }).catch(() => {});
-  } catch {}
+    // 避免測試只寫紀錄、推播送到另一個身分。綁定失敗要顯示，不可默默吞掉。
+    if (sub && profile) {
+      const r = await api("/api/me/push",
+        { method: "POST", body: JSON.stringify({ subscription: sub.toJSON() }) })
+        .catch(() => ({ status: 0, body: {} }));
+      pushState.bound = r.status === 200;
+      pushState.bindError = r.status === 200 ? "" : ("綁定失敗（" + (r.body.error || r.status) + "）");
+      if (r.status === 200 && profile) profile.pushSubs = r.body.pushSubs;
+    } else { pushState.bound = false; pushState.bindError = ""; }
+  } catch (e) { pushState.bindError = "推播狀態讀取失敗：" + e.message; }
+  return pushState;
 }
 function pwaGuideHtml() {
   if (isStandalone())
@@ -2587,6 +2605,8 @@ function pwaGuideHtml() {
     "</div>";
 }
 function pushControlHtml() {
+  if (isIOS() && !isStandalone())
+    return '<p class="small" style="margin-top:8px;color:var(--alert);font-weight:700">你現在用 Safari 分頁開，手機跳通知只在主畫面 App 裡有效，這裡測不會跳。請關掉分頁，從主畫面「彩球監測」圖示打開，再到通知設定送測試；打開後會自動把這台綁回目前身分。</p>';
   if (!pushState.supported)
     return '<p class="small" style="margin-top:8px;color:var(--alert)">這台裝置/瀏覽器不支援手機跳通知（Web Push）。iPhone 請先用 Safari 加入主畫面，再從主畫面圖示打開這頁開啟。</p>';
   const label = pushState.subscribed && pushState.permission !== "granted"
@@ -2606,14 +2626,21 @@ function pushControlHtml() {
     '" data-act="' + (pushState.subscribed ? "push-off" : "push-on") + '"' +
     (pushState.busy ? " disabled" : "") + ' style="margin-top:6px">' +
     (pushState.busy ? "處理中…" : pushState.subscribed ? "關閉這台的手機跳通知" : "開啟手機跳通知（鎖屏也跳）") +
-    "</button>" + lpHtml + "</div>";
+    "</button>" +
+    '<button type="button" class="btn alt" data-act="push-repair" style="margin-top:6px;margin-left:6px"' +
+    (pushState.busy ? " disabled" : "") + ">一鍵修復綁定</button>" +
+    '<p class="small" style="margin-top:6px">目前身分綁定裝置：' + (profile?.pushSubs ?? 0) +
+    " 台；這台訂閱：" + (pushState.subscribed ? "有" : "無") +
+    "；權限：" + esc(pushState.permission) +
+    (pushState.bindError ? '；<span style="color:var(--alert)">' + esc(pushState.bindError) + "</span>" : "") +
+    "</p>" + lpHtml + "</div>";
 }
 async function enablePush() {
   pushState.busy = true; renderNotify();
   try {
     const perm = await Notification.requestPermission();
     pushState.permission = perm;
-    if (perm !== "granted") { setNotifyErr("通知權限未允許，手機不會跳通知。請允許後再按一次。"); return; }
+    if (perm !== "granted") { setNotifyErr("通知權限未允許，手機不會跳。iPhone：設定 → 通知 → 彩球監測 → 開啟「允許通知」，回來再按一鍵修復綁定。"); return; }
     const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
     await navigator.serviceWorker.ready;
     const { body } = await api("/api/push/vapid-public");
@@ -3070,7 +3097,7 @@ document.addEventListener("click", async e => {
     if (installPrompt) { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; }
     return renderNotify();
   }
-  if (ds.act === "push-on") return enablePush();
+  if (ds.act === "push-on" || ds.act === "push-repair") return enablePush();
   if (ds.act === "push-off") return disablePush();
   if (ds.act === "retry-profile") { startMsg = ""; return ensureProfile(); }
   if (!draft) return;
@@ -3115,6 +3142,7 @@ document.addEventListener("click", async e => {
         : CH_LABEL[name] + " 還沒串接：先貼上憑證按儲存，再送測試");
       syncSaveBar(); return;
     }
+    if (name === "inapp") await refreshPushState().catch(() => {}); // 測試前先自動綁回目前身分
     setNotifyMsg("測試 " + name + " 中…"); setNotifyErr(""); renderNotify();
     const { status, body } = await api("/api/me/test",
       { method: "POST", body: JSON.stringify({ channel: name }) });
@@ -3266,6 +3294,8 @@ function scheduleRefresh() {
   scheduleRefresh();
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && tab === "live") { load(false); scheduleRefresh(); }
+    if (!document.hidden && tab === "notify" && profile)
+      refreshPushState().then(() => renderNotify()).catch(() => {});
   });
 })();
 </script></body></html>`;
