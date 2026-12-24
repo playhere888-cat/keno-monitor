@@ -229,6 +229,8 @@ try {
   assert.equal(gz.status, 200);
   const analysis = await (await worker.fetch(req("/api/analysis", "GET"), env)).json();
   assert.equal(analysis.analysis.windows[0].label, "半年");
+  assert.deepEqual(await (await worker.fetch(req("/api/analysis", "GET"), { KV: { get: async () => null } })).json(),
+    { ok: false, analysis: null }, "尚無分析資料");
   const liveState = await (await worker.fetch(req("/api/state", "GET"), env)).json();
   assert.equal(liveState.analysis, undefined, "live 不夾帶 analysis");
   // KV 額度：同狀態重推不寫不 list（索引取代 list、unchanged 跳過）
@@ -379,6 +381,7 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
   assert.equal(await st.get("me:old", "json"), null, "墓碑防 KV 復活");
   await st.put("tmp", "x", { expirationTtl: -10 });
   assert.equal(await st.get("tmp"), null, "TTL 過期回 null");
+  assert.equal(await _storeForTest({ DB }).get("no-kv"), null, "只綁 D1 也能讀");
   const names = (await st.list({ prefix: "me:" })).keys.map(k => k.name);
   assert.deepEqual(names, ["me:new"], "list 合併且排除墓碑");
   console.log("D1 STORE TESTS PASS");
@@ -388,14 +391,48 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
 {
   const page = await (await worker.fetch(req("/"), env)).text();
   assert.ok(page.includes("function scheduleRefresh()"), "倒數刷新排程存在");
-  assert.ok(page.includes("burstLeft = 6"), "開獎邊界 5 秒短刷上限");
-  assert.ok(page.includes('periodsKey() !== burstPeriods'), "刷到新期停短刷");
   assert.ok(page.includes("visibilitychange"), "hidden 暫停/回前景刷新");
-  assert.ok(page.includes('g.id !== "canada_w"'), "加拿大估算倒數不驅動短刷");
   assert.ok(page.includes("parts[0] + 4"), "斯洛伐克時間 +4h 轉台北");
   assert.ok(page.includes("開獎後即時刷新"), "頁首文案更新");
   const stRes = await worker.fetch(req("/api/state"), env);
   assert.equal(stRes.headers.get("Cache-Control"), "public, max-age=5",
     "state 快取 5 秒配合短刷");
+  // PAGE 是模板字串：正規式少跳脫一層會變成 /^(d{1,2})…/ 靜默失效（倒數曾因此算錯）
+  const js = page.split("<script>")[1].split("</" + "script>")[0];
+  assert.ok(js.includes("/^(\\d{2}):(\\d{2})$/"), "開獎時刻正規式跳脫正確");
+  assert.ok(!/[/(^]d\{\d/.test(js), "client 不得有掉了反斜線的 \\d");
+  assert.ok(js.includes("s.name.replace(/^.*\\s/"), "監測卡名稱去遊戲名正規式");
+  // 倒數：台灣 09:30 開、每 5 分鐘 → 09:36:16 時剩 03:44
+  const realNow = Date.now;
+  try {
+    Date.now = () => Date.UTC(2026, 11, 24, 1, 36, 16);
+    const grab = (from, to) => js.slice(js.indexOf(from), js.indexOf(to));
+    const times = { taiwan: "09:30", slovakia: "08:55", midnight: "23:58" };
+    const S = { updated_at: "2026-12-24T09:34:59+08:00" };
+    const { countdownSec, nextRefreshMs } = new Function("S", "GAMES", "latestOf",
+      grab("function lastDrawMs", "const fmtCountdown") +
+      grab("const waits", "function scheduleRefresh") +
+      "return { countdownSec, nextRefreshMs };")(
+      S,
+      ["taiwan", "slovakia", "canada_w"].map(id => ({ id, intervalMin: id === "slovakia" ? 2 : 5 })),
+      id => ({ time: times[id] || "" }));
+    assert.equal(countdownSec({ id: "taiwan", intervalMin: 5 }), 224);
+    assert.equal(countdownSec({ id: "midnight", intervalMin: 5 }), 104, "跨日往回推一天");
+    assert.equal(countdownSec({ id: "canada_w", intervalMin: 5 }), 223, "無時間欄用更新時刻估");
+    // 09:35 那期還沒進來：5 秒短刷最多 6 次，之後回 60 秒；停開（斯洛伐克）不驅動
+    assert.deepEqual(Array.from({ length: 7 }, nextRefreshMs),
+      [5000, 5000, 5000, 5000, 5000, 5000, 60000]);
+    times.taiwan = "09:35";                      // 刷到新期：停短刷
+    S.updated_at = "2026-12-24T09:36:10+08:00"; // 這期開獎後 70 秒才上線
+    assert.equal(nextRefreshMs(), 60000);
+    Date.now = () => Date.UTC(2026, 11, 24, 1, 40, 30);
+    assert.equal(nextRefreshMs(), 40000, "下一期照上次延遲 70 秒，09:41:10 才開始刷");
+  } finally { Date.now = realNow; }
+  // ETag：沒改版回 304、不送內容
+  const first = await worker.fetch(req("/"), env), tag = first.headers.get("ETag");
+  const cached = await worker.fetch(new Request("https://x/",
+    { headers: { "If-None-Match": "W/" + tag } }), env);
+  assert.equal(cached.status, 304);
+  assert.equal(await cached.text(), "");
   console.log("COUNTDOWN REFRESH TESTS PASS");
 }

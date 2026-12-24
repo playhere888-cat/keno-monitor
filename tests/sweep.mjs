@@ -71,7 +71,7 @@ function makeState() {
     todayStats[id] = winStat(200, kind[0], kind[1]);
   }
   return { v: 2, updated_at: new Date().toISOString(), periods, latest,
-    errors: {}, coverage, streams, backtest: {},
+    errors: {}, coverage, streams,
     today: { date: "2026-12-23", computedAt: new Date().toISOString(),
       games: ["oregon","taiwan","greece","canada_w","slovakia"].map(g =>
         ({ game: g, name: g, count: 200, firstTime: "00:00", lastTime: "22:56",
@@ -134,7 +134,7 @@ function makeEnv(withData) {
     async list({ prefix }) { return { keys: [...store.keys()]
       .filter(k => k.startsWith(prefix)).map(name => ({ name })) }; },
   };
-  return { KV, COLLECTOR_TOKEN: "sweep-token" };
+  return { KV };
 }
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, opts) => {
@@ -252,6 +252,9 @@ for (const width of WIDTHS) {
   await clickText(page, "依期間"); await clickText(page, "一週"); await clickText(page, "半年");
   await clickText(page, "連續交替"); await clickText(page, "連續一樣");
   await page.locator('button[data-btlen="7"]').first().click(); await page.waitForTimeout(150);
+  await page.locator('#analysis-backtest svg circle[data-btlen="6"]').click(); await page.waitForTimeout(150);
+  ok((await page.locator("#view-analysis").innerText()).includes("目前連 6 期"),
+     `[${width}] 點圖上的點切換期數`);
   // 策略切換
   await clickText(page, "賠率 2.00"); await clickText(page, "倍投≤6手"); await clickText(page, "連9");
   // 模擬輸入

@@ -8,14 +8,14 @@
 // collector 認領制：POST /api/collector/claim 僅 CLAIM_OPEN=1 且 KV 無 hash 時
 // 接受一次，只存 SHA-256 hash；auth 只比 KV hash，env COLLECTOR_TOKEN 不再使用。
 
-export const MIN_THRESHOLD = 3;
-export const MAX_THRESHOLD = 12;
-export const DEFAULT_THRESHOLD = 7;
-export const DEFAULT_DAILY_CAP = 20;
-export const PERSONAL_DAILY_CAP = 50;
-export const TEST_COOLDOWN_MS = 30_000;
+const MIN_THRESHOLD = 3;
+const MAX_THRESHOLD = 12;
+const DEFAULT_THRESHOLD = 7;
+const DEFAULT_DAILY_CAP = 20;
+const PERSONAL_DAILY_CAP = 50;
+const TEST_COOLDOWN_MS = 30_000;
 
-export const STREAM_CATALOG = [
+const STREAM_CATALOG = [
   ["oregon.sum.size", "Oregon Keno 總和大小"], ["oregon.sum.parity", "Oregon Keno 總和單雙"],
   ["oregon.super.size", "Oregon Keno BullsEye大小"], ["oregon.super.parity", "Oregon Keno BullsEye單雙"],
   ["taiwan.super.size", "台灣賓果賓果 超級獎號大小"], ["taiwan.super.parity", "台灣賓果賓果 超級獎號單雙"],
@@ -26,8 +26,8 @@ export const STREAM_CATALOG = [
   ["slovakia.sum.size", "斯洛伐克基諾彩 總和大小"], ["slovakia.sum.parity", "斯洛伐克基諾彩 總和單雙"],
 ];
 const STREAM_IDS = new Set(STREAM_CATALOG.map(([id]) => id));
-export const CHANNELS = ["inapp", "discord", "line", "telegram", "whatsapp"];
-export const STRATEGY_VARIANTS = [
+const CHANNELS = ["inapp", "discord", "line", "telegram", "whatsapp"];
+const STRATEGY_VARIANTS = [
   ["flat1", "平注單發", 1], ["flat_chase5", "平注追打≤5手", 5],
   ["mart3", "倍投≤3手", 3], ["mart4", "倍投≤4手", 4],
   ["mart5", "倍投≤5手", 5], ["mart6", "倍投≤6手", 6],
@@ -48,7 +48,8 @@ function store(env) {
   if (!env.DB) return env.KV;
   const db = env.DB;
   const ready = () => d1Ready || (d1Ready = db.prepare(
-    "CREATE TABLE IF NOT EXISTS kv_store (k TEXT PRIMARY KEY, v TEXT, exp INTEGER)").run());
+    "CREATE TABLE IF NOT EXISTS kv_store (k TEXT PRIMARY KEY, v TEXT, exp INTEGER)").run()
+    .catch(e => { d1Ready = null; throw e; })); // 失敗不快取，下個請求重試
   const parse = (raw, type) => type === "json" ? JSON.parse(raw) : raw;
   return {
     async get(key, type) {
@@ -59,7 +60,7 @@ function store(env) {
         if (row.exp && row.exp * 1000 < Date.now()) return null;
         return parse(row.v, type);
       }
-      if (store(env)) {
+      if (env.KV) {
         const raw = await env.KV.get(key);
         if (raw != null) {
           await db.prepare("INSERT OR IGNORE INTO kv_store (k, v, exp) VALUES (?, ?, NULL)")
@@ -88,7 +89,7 @@ function store(env) {
       const now = Math.floor(Date.now() / 1000);
       const names = new Set(results.filter(r => r.exp !== -1 && !(r.exp && r.exp < now)).map(r => r.k));
       const tomb = new Set(results.filter(r => r.exp === -1).map(r => r.k));
-      if (store(env)) {
+      if (env.KV) {
         const kvList = await env.KV.list({ prefix });
         for (const { name } of kvList.keys) {
           if (names.has(name) || tomb.has(name)) continue;
@@ -286,6 +287,9 @@ const SECRET_FIELDS = {
 export function channelConfigured(name, cfg = {}) {
   return VALIDATORS[name] ? VALIDATORS[name](cfg) : false;
 }
+// 站內紀錄預設開、其他管道預設關
+const channelEnabled = (name, cfg = {}) =>
+  name === "inapp" ? cfg.enabled !== false : cfg.enabled === true;
 
 function mask(v) {
   if (!v) return null;
@@ -299,7 +303,7 @@ export function publicProfile(profile) {
   for (const name of CHANNELS) {
     const c = profile.channels?.[name] || {};
     channels[name] = {
-      enabled: name === "inapp" ? c.enabled !== false : c.enabled === true,
+      enabled: channelEnabled(name, c),
       configured: channelConfigured(name, c),
       masked: Object.fromEntries(SECRET_FIELDS[name].map(f => [f, mask(c[f])])),
       status: c.status || null,
@@ -317,7 +321,7 @@ export function mergeChannels(existing = {}, incoming = {}) {
   for (const name of CHANNELS) {
     const prev = existing[name] || {};
     const inc = incoming[name] || {};
-    const merged = { ...prev, enabled: name === "inapp" ? inc.enabled !== false : inc.enabled === true };
+    const merged = { ...prev, enabled: channelEnabled(name, inc) };
     for (const f of SECRET_FIELDS[name]) {
       if (inc[f] === null) delete merged[f];
       else if (typeof inc[f] === "string" && inc[f].trim()) merged[f] = inc[f].trim();
@@ -387,7 +391,7 @@ async function tgSend(env, chatId, text) {
 
 // ---- Web Push（PWA 手機跳通知）：VAPID + RFC8291 aes128gcm ----
 // VAPID 私鑰只存 KV（push:vapid），由 collector 認證端點寫入，不進 repo/聊天。
-export const VAPID_KV_KEY = "push:vapid";
+const VAPID_KV_KEY = "push:vapid";
 export function b64urlEncode(bytes) {
   let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -525,8 +529,7 @@ async function dispatchPersonal(env, state) {
     profile.sentByChannel = profile.sentByChannel || {};
     for (const name of CHANNELS) {
       const cfg = profile.channels?.[name] || {};
-      const enabled = name === "inapp" ? cfg.enabled !== false : cfg.enabled === true;
-      if (!enabled || !channelConfigured(name, cfg)) continue;
+      if (!channelEnabled(name, cfg) || !channelConfigured(name, cfg)) continue;
       const sentCh = new Set(profile.sentByChannel[name] || []);
       const pending = hits.filter(h => !sentCh.has(h.key));
       if (!pending.length) { results[name] = "recorded"; continue; }
@@ -577,7 +580,7 @@ async function dispatchPersonal(env, state) {
 // ---- collector 認領（claim-on-first-use，消除兩邊對字串） ----
 // KV 只存 token 的 SHA-256 hash；認領成功後 KV 有 hash 即永久拒絕再認領。
 // CLAIM_OPEN var 只在部署認領窗口短暫開 1，認領後推 0 關閉（雙保險）。
-export const COLLECTOR_HASH_KEY = "collector:token_hash";
+const COLLECTOR_HASH_KEY = "collector:token_hash";
 const CLAIM_MAX_ATTEMPTS = 5; // 每 IP 每 10 分鐘
 
 function timingSafeEqual(a, b) {
@@ -743,10 +746,12 @@ export function streaksOf(seq) {
   }
   return [same, alt];
 }
-const EP_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+// decodeEpisodes／simulateEpisodes 會原樣嵌進頁面給前端用（見 PAGE），
+// 函式內不得引用外部變數或宣告具名內部函式。
 export function decodeEpisodes(text) {
+  const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
   return [...(text || "")].map(ch => {
-    const v = EP_ALPHABET.indexOf(ch);
+    const v = alphabet.indexOf(ch);
     return { losses: Math.floor(v / 3), end: ["w", "t", "o"][v % 3] };
   });
 }
@@ -783,8 +788,8 @@ export function simulateEpisodes(eps, base, bankroll, payout, cap) {
            wagered, pnl, bankrollStart: bankroll, bankrollEnd: bal,
            bankrollMin: minBal, maxDrawdown: dd, worstEpisode: worst,
            ruin: ruinAt !== null, ruinAtTrigger: ruinAt, curve,
-           winPct: wins + busts ? Math.round(wins * 10000 / (wins + busts)) / 100 : null,
-           roiPct: wagered ? Math.round(pnl * 10000 / wagered) / 100 : null };
+           winPct: wins + busts ? Math.round(wins * 100 / (wins + busts) * 100) / 100 : null,
+           roiPct: wagered ? Math.round(pnl * 100 / wagered * 100) / 100 : null };
 }
 
 async function handleHealthCheck(env) {
@@ -830,8 +835,8 @@ async function handleHealthCheck(env) {
       sanitized.streamModes["taiwan.sum.size"] === "both" &&
       sanitized.strategyN === 9 && sanitized.strategyVariant === "mart6",
       "超界門檻夾回 3–12、接近警示 < 門檻、每種模式與策略防呆");
-  const state = await store(env).get("state", "json");
-  const analysis = await store(env).get("analysis", "json");
+  const [state, analysis] = await Promise.all(
+    [store(env).get("state", "json"), store(env).get("analysis", "json")]);
   const streamCount = Object.keys(state?.streams || {}).length;
   add("collector-state", "collector 推送狀態", streamCount === 16,
       streamCount === 16 ? `16 種即時資料已推送，更新於 ${state.updated_at || "未知"}`
@@ -985,19 +990,19 @@ async function handlePersonal(request, env, url) {
 }
 
 const GAMES_META = [
-  { id: "oregon", name: "Oregon Keno", intervalMin: 4, drawsPerDay: 344, superLabel: "BullsEye",
+  { id: "oregon", name: "Oregon Keno", intervalMin: 4, superLabel: "BullsEye",
     sourceName: "988cp 公開開獎頁", sourceUrl: "https://m.988cp.net/history?g=OREKeno",
     sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
-  { id: "taiwan", name: "台灣賓果賓果", intervalMin: 5, drawsPerDay: 203, superLabel: "超級獎號",
+  { id: "taiwan", name: "台灣賓果賓果", intervalMin: 5, superLabel: "超級獎號",
     sourceName: "988cp 公開開獎頁", sourceUrl: "https://m.988cp.net/history?g=BingoBingo",
     sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
-  { id: "greece", name: "希臘基諾彩", intervalMin: 5, drawsPerDay: 288, superLabel: "BullsEye",
+  { id: "greece", name: "希臘基諾彩", intervalMin: 5, superLabel: "BullsEye",
     sourceName: "luckyplay.gr（OPAP 資料）", sourceUrl: "https://www.luckyplay.gr/en/opap-draws/kino",
     sourceOnce: "一次近 100 期，另可逐日查詢整天 288 期", sourceDepth: "逐日回溯實測至少 2 年，已回補半年" },
-  { id: "canada_w", name: "加拿大西部基諾彩", intervalMin: 5, drawsPerDay: 264, superLabel: null,
+  { id: "canada_w", name: "加拿大西部基諾彩", intervalMin: 5, superLabel: null,
     sourceName: "kenospots 公開開獎頁", sourceUrl: "https://kenospots.com/provinces/wclc-keno/results/",
     sourceOnce: "一次近 10 期", sourceDepth: "無歷史查詢，靠刷新累積" },
-  { id: "slovakia", name: "斯洛伐克基諾彩", intervalMin: 2, drawsPerDay: 720, superLabel: null,
+  { id: "slovakia", name: "斯洛伐克基諾彩", intervalMin: 2, superLabel: null,
     sourceName: "988cp 公開開獎頁", sourceUrl: "https://m.988cp.net/history?g=SKKeno",
     sourceOnce: "一次近 100 期", sourceDepth: "日期查詢只給當日最後 20 期，無法回補連續歷史，靠刷新累積" },
 ];
@@ -1134,7 +1139,6 @@ footer li{margin-top:6px}footer strong{color:var(--text)}
 .stickybar[hidden]{display:none}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:60;width:max-content;max-width:min(92vw,560px);box-sizing:border-box;border-radius:14px;background:var(--text);color:var(--bg);padding:10px 16px;font-size:14px;font-weight:700;line-height:1.5;box-shadow:0 10px 28px rgba(0,0,0,.28);text-align:center}
 .toast.err{background:var(--alert);color:#fff}
-.msg{font-size:14px;font-weight:700;margin-top:10px;line-height:1.6}
 .ok{color:var(--good)}.err{color:var(--alert)}
 svg.chart{display:block;margin:0 auto;width:100%;max-width:672px}
 .ratiobar{position:relative;margin-top:4px;display:flex;height:16px;overflow:hidden;border-radius:999px}
@@ -1178,13 +1182,14 @@ h2.big{margin-top:32px;font-size:18px;font-weight:900}
 <script>
 const CATALOG = ${JSON.stringify(STREAM_CATALOG)};
 const GAMES = ${JSON.stringify(GAMES_META)};
-const VARIANTS = [["flat1","平注單發",1],["flat_chase5","平注追打≤5手",5],["mart3","倍投≤3手",3],["mart4","倍投≤4手",4],["mart5","倍投≤5手",5],["mart6","倍投≤6手",6]];
+const VARIANTS = ${JSON.stringify(STRATEGY_VARIANTS)};
+const CHANNELS = ${JSON.stringify(CHANNELS)};
 const LENGTHS = [3,4,5,6,7,8,9];
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const num = x => Number(x || 0).toLocaleString("zh-TW", { maximumFractionDigits: 2 });
 const signed = x => (x > 0 ? "+" : "") + num(x);
-const compactN = n => n >= 10000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : num(n);
+const compactN = n => n >= 10000 ? (n / 1000).toFixed(1).replace(/\\.0$/, "") + "k" : num(n);
 function fmtTime(iso) {
   if (!iso) return "—";
   return new Date(iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei",
@@ -1194,7 +1199,7 @@ function valueColor(v) {
   return v === "大" ? "var(--big)" : v === "小" ? "var(--small)" :
          v === "單" ? "var(--odd)" : v === "雙" ? "var(--even)" : "var(--dim)";
 }
-const OPP = { "大": "小", "小": "大", "單": "雙", "雙": "單" };
+const OPP = ${JSON.stringify(OPPOSITE)};
 function wilson(part, n) {
   if (!n) return null;
   const z = 1.96, p = part / n, d = 1 + z * z / n;
@@ -1394,7 +1399,7 @@ function streamOf(id) {
     signal = { hand, cap, capped: hand > cap, direction: OPP[st.last], streak: same };
   }
   return { id, name, game: id.split(".")[0], same, alt, last: st.last || null,
-           recent: st.recent || [], history_n: st.history_n || 0,
+           recent: st.recent || [],
            stats100: st.stats100, stats300: st.stats300,
            alert, length, signal, best: Math.max(same, alt) };
 }
@@ -1426,25 +1431,28 @@ function sumLabels(sum) {
 function superLabels(n) { return [n >= 41 ? "大" : "小", n % 2 ? "單" : "雙"]; }
 function colored(v) { return '<b style="color:' + valueColor(v) + '">' + esc(v) + "</b>"; }
 
+function streamBadges(s) {
+  return (s.signal && !s.signal.capped
+    ? '<span class="badge strat">策略' + (s.signal.hand === 1 ? "進場" : "追打第" + s.signal.hand + "手") +
+      "押" + esc(s.signal.direction) + "</span>" : "") +
+    (!notifyEnabled(s.id) ? '<span class="badge dim">只顯示不通知</span>' : "");
+}
+
 // ---- 即時監控 ----
 let countdownTimer = null;
+// 最新一期開獎時刻（台北 HH:MM → epoch ms）；來源無時間欄回 null
+function lastDrawMs(g) {
+  const m = /^(\\d{2}):(\\d{2})$/.exec(latestOf(g.id)?.time || "");
+  if (!m) return null;
+  const now = Date.now(), DAY = 86400000, TZ = 8 * 3600000;
+  const midnight = Math.floor((now + TZ) / DAY) * DAY - TZ;
+  const t = midnight + (Number(m[1]) * 60 + Number(m[2])) * 60000;
+  return t > now + g.intervalMin * 60000 ? t - DAY : t;
+}
 function countdownSec(g) {
   const intervalMs = g.intervalMin * 60000, now = Date.now();
-  const l = latestOf(g.id), m = /^(\d{1,2}):(\d{2})$/.exec(l?.time || "");
-  if (m) {
-    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei",
-      year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(now));
-    const get = t => Number(parts.find(x => x.type === t)?.value || 0);
-    const midnight = Date.UTC(get("year"), get("month") - 1, get("day")) - 8 * 3600000;
-    let latestEpoch = midnight + (Number(m[1]) * 60 + Number(m[2])) * 60000;
-    if (latestEpoch > now + intervalMs) latestEpoch -= 24 * 3600000;
-    let next = latestEpoch + intervalMs;
-    while (next <= now) next += intervalMs;
-    return Math.ceil((next - now) / 1000);
-  }
-  const base = S?.updated_at ? new Date(S.updated_at).getTime() : now;
-  const elapsed = Math.max(0, now - base);
-  return Math.ceil((intervalMs - elapsed % intervalMs) / 1000);
+  const base = lastDrawMs(g) ?? (S?.updated_at ? new Date(S.updated_at).getTime() : now);
+  return Math.ceil((intervalMs - Math.max(0, now - base) % intervalMs) / 1000);
 }
 const fmtCountdown = sec => String(Math.floor(sec / 60)).padStart(2, "0") + ":" +
   String(sec % 60).padStart(2, "0");
@@ -1536,10 +1544,7 @@ function renderLive() {
         esc(s.name) +
         (s.alert ? '<span class="badge alert">通知中 ' + s.length + " 期</span>" : "") +
         (warn ? '<span class="badge near">接近 ' + TH + " 期</span>" : "") +
-        (s.signal && !s.signal.capped
-          ? '<span class="badge strat">策略' + (s.signal.hand === 1 ? "進場" : "追打第" + s.signal.hand + "手") +
-            "押" + esc(s.signal.direction) + "</span>" : "") +
-        (!notifyEnabled(s.id) ? '<span class="badge dim">只顯示不通知</span>' : "") +
+        streamBadges(s) +
         '</p><p class="small" style="margin:0">連續' + esc(s.last || "和") + " " + s.same +
         " 期 · 連續交替 " + s.alt + ' 期</p><div style="margin-top:6px">' +
         progress(s.best, TH, s.alert, warn) + "</div></div>" +
@@ -1552,13 +1557,17 @@ function renderLive() {
   // 16 種目前 streak 移到最上面（使用者 2026-12-24 定版）：第一眼看到，KPI/策略/期號在後。
   let h = rankCard + kpiHtml + sigCard + gamesCard;
   // 監測卡摺疊
-  h += '<details style="margin-top:16px" id="monitor-details"><summary class="card" style="margin-top:0;font-size:16px">監測卡' +
+  h += '<details style="margin-top:16px" id="monitor-details" data-d="monitor"><summary class="card" style="margin-top:0;font-size:16px">監測卡' +
     '<span style="margin-left:8px;font-size:14px;font-weight:400;color:var(--dim)">16 種卡片、通知紀錄、判定與來源（點開展開）</span></summary>' +
     '<div id="monitor-body"></div></details>';
+  // 重繪前記住使用者展開的區塊，刷新後不收合
+  const opened = [...el.querySelectorAll("details[open]")].map(d => d.dataset.d);
   el.innerHTML = h;
   renderMonitor();
+  for (const d of el.querySelectorAll("details")) if (opened.includes(d.dataset.d)) d.open = true;
   clearInterval(countdownTimer);
   countdownTimer = setInterval(() => {
+    if (document.hidden || tab !== "live") return;
     document.querySelectorAll("[data-countdown]").forEach(node => {
       const g = gameMeta(node.dataset.countdown);
       if (g) node.textContent = fmtCountdown(countdownSec(g));
@@ -1568,7 +1577,7 @@ function renderLive() {
 function streamCard(s) {
   const cfg = mySettings(), TH = cfg.threshold, NEAR = cfg.nearThreshold;
   const warn = !s.alert && notifyEnabled(s.id) && s.best >= NEAR;
-  const metricLabel = s.name.replace(/^.*?\s/, "");
+  const metricLabel = s.name.replace(/^.*\\s/, "");
   const winRow = (w, label) => {
     if (!w) return "";
     const counts = w.counts || {};
@@ -1586,10 +1595,7 @@ function streamCard(s) {
     '<div style="min-width:0;flex:1"><h3 style="margin:0;font-weight:900;font-size:16px">' + esc(metricLabel) +
     (s.alert ? '<span class="badge alert">通知中 ' +
       (s.same >= s.alt ? "連續" + esc(s.last) : "連續交替") + " " + s.length + " 期</span>" : "") +
-    (s.signal && !s.signal.capped
-      ? '<span class="badge strat">策略' + (s.signal.hand === 1 ? "進場" : "追打第" + s.signal.hand + "手") +
-        "押" + esc(s.signal.direction) + "</span>" : "") +
-    (!notifyEnabled(s.id) ? '<span class="badge dim">只顯示不通知</span>' : "") + "</h3>" +
+    streamBadges(s) + "</h3>" +
     '<p class="meta" style="margin:2px 0 0">' +
     (s.last ? '連續<b style="color:' + valueColor(s.last) + '"> ' + esc(s.last) + " " + s.same +
       ' 期</b> · 交替 <b style="color:var(--text)">' + s.alt + "</b> 期"
@@ -1662,7 +1668,7 @@ function renderMonitor() {
       h += '<p class="meta" style="margin-top:12px">本遊戲的種別已設為只通知或都不，不顯示卡片（到通知設定可改）。</p>';
     } else {
       const open = monitorFilter !== "all" || list.some(s => s.alert);
-      h += '<details style="margin-top:12px"' + (open ? " open" : "") +
+      h += '<details style="margin-top:12px" data-d="' + g.id + '"' + (open ? " open" : "") +
         '><summary class="meta" style="font-weight:700">' + list.length +
         " 種卡片（目前連續、近 100／300 期、路單）</summary>" +
         '<div class="streamgrid">' + list.map(streamCard).join("") + "</div></details>";
@@ -1677,7 +1683,7 @@ function renderMonitor() {
   // 通知紀錄（個人）
   const deliveries = profile?.deliveries || [];
   h += card(null, null,
-    '<details><summary style="font-size:16px">通知紀錄</summary>' +
+    '<details data-d="records"><summary style="font-size:16px">通知紀錄</summary>' +
     (deliveries.length
       ? '<ul class="rows">' + deliveries.map(d =>
           '<li class="flex" style="font-size:14px">' + ball(d.last, "sm") +
@@ -1689,7 +1695,7 @@ function renderMonitor() {
                  : "建立「我的通知」後，達你的門檻的通知會記在這裡。") + "</p>") +
     "</details>");
   h += card(null, null,
-    '<details><summary style="font-size:16px">判定與來源</summary>' +
+    '<details data-d="rules"><summary style="font-size:16px">判定與來源</summary>' +
     '<div class="meta" style="margin-top:8px">' +
     "<p>判定：總和 &gt;810 大、&lt;810 小、=810 和（大小與單雙皆中斷）；超級獎號／BullsEye 01–40 小、41–80 大；單雙看奇偶。連續 " +
     TH + " 期一樣或連續 " + TH + " 期交替就通知，之後每期延續就持續通知，直到中斷。每 2 分鐘自動刷新開獎。</p>" +
@@ -2008,52 +2014,18 @@ function strategyHtml() {
     '<p class="small" style="margin-top:12px">假設：和局退款（站內規則未核對，若判輸 EV 再低約 0.44%/注）；合併含同遊戲大小/單雙相關、非獨立樣本，且目前希臘長歷史主導，正損益格子多為樣本波動與多重比較，不可當獲利證據。娛樂最小傷害版：平注單發、只等連 7–9、單位 ≤ 本金 0.5%、停損停利 ±5 單位、不倍投。</p>');
   return h;
 }
-const EP_ALPHA = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-function decodeEps(text) {
-  return [...(text || "")].map(ch => {
-    const v = EP_ALPHA.indexOf(ch);
-    return { losses: Math.floor(v / 3), end: ["w", "t", "o"][v % 3] };
-  });
-}
+// 模擬與後端健康檢查共用同一份函式
+const decodeEpisodes = ${decodeEpisodes};
+const simulateEpisodes = ${simulateEpisodes};
 function simBacktest(eps, base, bankroll, payout, cap) {
-  let bal = bankroll, minBal = bankroll, pnl = 0, wagered = 0;
-  let settled = 0, wins = 0, busts = 0, ties = 0, opens = 0, ruinAt = null, worst = 0;
-  const curve = [bal];
-  for (let i = 0; i < eps.length; i++) {
-    const { losses, end } = eps[i];
-    if (end === "o" && losses < cap) { opens++; continue; }
-    let ep = 0, done = false;
-    for (let k = 1; k <= cap; k++) {
-      const bet = base * 2 ** (k - 1);
-      if (k <= losses) {
-        if (bal < bet) { ruinAt = i + 1; break; }
-        bal -= bet; ep -= bet; wagered += bet; minBal = Math.min(minBal, bal);
-        if (k === cap) { busts++; done = true; }
-      } else if (end === "w") {
-        if (bal < bet) { ruinAt = i + 1; break; }
-        bal += bet * (payout - 1); ep += bet * (payout - 1); wagered += bet;
-        wins++; done = true; break;
-      } else if (end === "t") { ties++; done = true; break; }
-      else break;
-    }
-    minBal = Math.min(minBal, bal);
-    if (ruinAt !== null) { pnl += ep; curve.push(bal); break; }
-    if (done) { settled++; pnl += ep; worst = Math.min(worst, ep); curve.push(bal); }
-    else opens++;
+  const r = simulateEpisodes(eps, base, bankroll, payout, cap);
+  for (const k of ["wagered", "pnl", "bankrollEnd", "bankrollMin", "maxDrawdown", "worstEpisode"])
+    r[k] = Math.round(r[k] * 100) / 100;
+  if (r.curve.length > 400) {
+    const step = Math.ceil(r.curve.length / 400);
+    r.curve = r.curve.filter((_, i) => i % step === 0 || i === r.curve.length - 1);
   }
-  let peak = curve[0], dd = 0;
-  for (const c of curve) { peak = Math.max(peak, c); dd = Math.max(dd, peak - c); }
-  const round2 = x => Math.round(x * 100) / 100;
-  return { triggers: eps.length, settled, wins, busts, ties, open: opens,
-    winPct: wins + busts ? round2(wins * 100 / (wins + busts)) : null,
-    wagered: round2(wagered), pnl: round2(pnl),
-    roiPct: wagered ? round2(pnl * 100 / wagered) : null,
-    bankrollStart: bankroll, bankrollEnd: round2(bal), bankrollMin: round2(minBal),
-    maxDrawdown: round2(dd), worstEpisode: round2(worst),
-    ruin: ruinAt !== null, ruinAtTrigger: ruinAt,
-    curve: curve.length > 400
-      ? curve.filter((_, i) => i % Math.ceil(curve.length / 400) === 0 || i === curve.length - 1)
-      : curve };
+  return r;
 }
 function simulatorHtml() {
   const baseN = Math.max(0, Number(simSel.base) || 0);
@@ -2077,7 +2049,7 @@ function simulatorHtml() {
     const text = simSel.scope === "merged"
       ? A.simulator?.episodes_merged?.[simSel.entryN]
       : A.simulator?.episodes_per_stream?.[simSel.scope]?.[simSel.entryN];
-    const r = simBacktest(decodeEps(text), baseN, bankrollN, payoutN, cap);
+    const r = simBacktest(decodeEpisodes(text), baseN, bankrollN, payoutN, cap);
     result = '<div class="kpis" style="margin-top:12px">' +
       kpi("觸發 / 結算", num(r.triggers) + " / " + num(r.settled),
           "贏 " + num(r.wins) + " · 追滿爆 " + num(r.busts) + " · 和退款 " + num(r.ties) +
@@ -2141,13 +2113,12 @@ function simulatorHtml() {
 const codeKey = "keno-personal-code";
 const normCode = v => { const c = String(v || "").trim().toLowerCase();
   return /^k[0-9a-f]{32}$/.test(c) ? c : ""; };
-const cookieCode = () => normCode((document.cookie.match(/(?:^|; )keno-personal-code=([^;]*)/) || [])[1]
-  ? decodeURIComponent(document.cookie.match(/(?:^|; )keno-personal-code=([^;]*)/)[1]) : "");
+const cookieCode = () =>
+  normCode((document.cookie.match(/(?:^|; )keno-personal-code=([^;]*)/) || [])[1]);
 function storeCode(c) { localStorage.setItem(codeKey, c);
   document.cookie = codeKey + "=" + encodeURIComponent(c) +
     "; Max-Age=31536000; Path=/; SameSite=Lax; Secure"; }
 function clearCode() { localStorage.removeItem(codeKey);
-  localStorage.removeItem("keno-link-copied");
   document.cookie = codeKey + "=; Max-Age=0; Path=/; SameSite=Lax; Secure"; }
 const storedCode = normCode(localStorage.getItem(codeKey)) || cookieCode();
 const urlCode = normCode(new URLSearchParams(location.search).get("code"));
@@ -2175,9 +2146,7 @@ function isDirty() {
   if (!draft || !draftChannels) return false;
   const cap = Number(document.getElementById("f-cap")?.value);
   const d = cap ? { ...draft, dailyCap: cap } : draft;
-  return JSON.stringify({ d, c: draftChannels }) !== savedSnapshot ||
-    Object.values(creds).some(v => String(v || "").trim()) ||
-    Object.values(clears).some(Boolean);
+  return JSON.stringify({ d, c: draftChannels }) !== savedSnapshot || credsPending();
 }
 function syncSaveBar() {
   const bar = document.getElementById("save-bar");
@@ -2192,7 +2161,7 @@ function resetDraft() {
   if (!profile) { draft = null; draftChannels = null; savedSnapshot = ""; return; }
   draft = JSON.parse(JSON.stringify(profile.settings));
   draftChannels = {};
-  for (const name of ["inapp", "discord", "line", "telegram", "whatsapp"])
+  for (const name of CHANNELS)
     draftChannels[name] = !!profile.channels[name]?.enabled;
   creds = {}; clears = {}; confirmDelete = false;
   savedSnapshot = JSON.stringify({ d: draft, c: draftChannels });
@@ -2447,7 +2416,7 @@ function renderNotify() {
     "</div>" +
     '<div style="border-top:1px solid var(--border);padding-top:12px;display:grid;gap:10px">' +
     '<p style="margin:0;font-size:14px;font-weight:700">接收管道（選在哪收到；改了設定下方會出現儲存列）</p>' +
-    ["inapp", "discord", "line", "telegram", "whatsapp"].map(channelCard).join("") +
+    CHANNELS.map(channelCard).join("") +
     (Object.values(draftChannels).every(v => !v)
       ? '<p style="font-size:14px;color:var(--alert)">沒有開啟任何接收管道：達門檻也不會送到任何地方（紀錄仍會保留供查詢）。</p>' : "") +
     "</div></div>");
@@ -2525,7 +2494,7 @@ async function saveNotify(auto = false) {
   const sent = JSON.stringify({ d: draft, c: draftChannels });
   const sentCreds = JSON.stringify({ creds, clears });
   const channels = {};
-  for (const name of ["inapp", "discord", "line", "telegram", "whatsapp"]) {
+  for (const name of CHANNELS) {
     channels[name] = { enabled: !!draftChannels[name] };
     for (const [field] of CH_FIELDS[name] || [])
       channels[name][field] = clears[name] ? null : (creds[name + "." + field] || "");
@@ -2646,14 +2615,14 @@ async function ensureAnalysis() {
   if (tab === "analysis") renderAnalysis();
 }
 let refreshing = false;
-async function load(manual) {
+async function load(manual, pending) {
   if (refreshing) return;
   refreshing = true;
   const btn = $("btn-refresh");
   btn.disabled = true; btn.textContent = "刷新中…";
   if (manual) $("head-status").textContent = "刷新開獎中…";
   try {
-    const r = await fetch("/api/state");
+    const r = await (pending || fetch("/api/state"));
     S = await r.json();
     botUsername = S.bot_username;
     const stale = S.updated_at && Date.now() - new Date(S.updated_at) > 10 * 60000;
@@ -2779,7 +2748,6 @@ document.addEventListener("click", async e => {
   if (ds.act === "link") {
     const link = location.origin + location.pathname + "?code=" + code + "&tab=notify";
     try { await navigator.clipboard.writeText(link);
-      localStorage.setItem("keno-link-copied", "1");
       setNotifyMsg("備份連結已複製，換手機時用它開啟，不要傳給別人。"); setNotifyErr(""); }
     catch { setNotifyMsg("你的備份連結：" + link, 20000); setNotifyErr(""); }
     return renderNotify();
@@ -2795,9 +2763,10 @@ document.addEventListener("click", async e => {
   }
 });
 document.addEventListener("click", e => {
-  const row = e.target.closest("tr[data-btrow]");
-  if (row && !e.target.closest("button")) {
-    btSel.len = Number(row.dataset.btrow); renderAnalysis();
+  // 表格列與圖上的點／長條（非 button，不走上面的處理）
+  const hit = e.target.closest("tr[data-btrow],svg [data-btlen]");
+  if (hit && !e.target.closest("button")) {
+    btSel.len = Number(hit.dataset.btrow || hit.dataset.btlen); renderAnalysis();
   }
 });
 document.addEventListener("input", e => {
@@ -2831,34 +2800,41 @@ document.addEventListener("submit", e => {
   }
   renderAnalysis();
 });
-// ---- 倒數刷新：平常 60 秒；接近開獎邊界改 5 秒短刷，刷到新期停；
+// ---- 倒數刷新：平常 60 秒；預計新一期資料上線時起 5 秒短刷（每期上限 6 次），刷到新期停；
 // 頁面沒在看（hidden）暫停，回到前景立即刷一次。 ----
-let refreshTimer = null, burstLeft = 0, burstPeriods = "";
-function periodsKey() { return JSON.stringify(S?.periods || {}); }
-function nextDrawInSec() {
-  if (!S || !Object.keys(S.streams || {}).length) return 60;
-  // 加拿大來源無時間欄、倒數為估算，不驅動短刷（搭其他彩種邊界刷新）
-  return Math.min(...GAMES.filter(g => g.id !== "canada_w").map(g => countdownSec(g)));
+// 各來源開獎後多久才有資料差很多（約 30 秒到 2 分鐘），依上一期實際延遲決定何時開始刷。
+const waits = {}; // 遊戲 → { last: 最新一期時刻, lag: 開獎到上線延遲, n: 已短刷次數 }
+let refreshTimer = null;
+function nextRefreshMs() {
+  const now = Date.now();
+  let delay = 60000, waiting = false;
+  for (const g of GAMES) {
+    const last = lastDrawMs(g);
+    // 無時間欄（加拿大）或超過 30 分鐘沒新期（停開/來源故障）不驅動短刷
+    if (last === null || now - last > 30 * 60000) continue;
+    const w = waits[g.id] ||= { last, lag: 14000, n: 0 };
+    if (w.last !== last) {
+      w.lag = Math.min(150000, Math.max(10000, new Date(S.updated_at) - last));
+      w.last = last; w.n = 0;
+    }
+    const ms = last + g.intervalMin * 60000 + w.lag - now;
+    if (ms > 0) delay = Math.min(delay, ms);
+    else if (w.n < 6) { w.n++; waiting = true; }
+  }
+  return Math.max(1000, waiting ? Math.min(5000, delay) : delay);
 }
 function scheduleRefresh() {
   clearTimeout(refreshTimer);
   if (document.hidden) return;
-  const inSec = nextDrawInSec();
-  let delay;
-  if (burstLeft > 0) delay = 5000;
-  else if (inSec <= 65) { delay = Math.max(1000, (inSec + 4) * 1000); burstLeft = 6; burstPeriods = periodsKey(); }
-  else delay = 60000;
   refreshTimer = setTimeout(async () => {
     if (document.hidden) return;
     if (tab === "live") await load(false);
-    if (burstLeft > 0) {
-      burstLeft--;
-      if (periodsKey() !== burstPeriods) burstLeft = 0;  // 刷到新期停短刷
-    }
     scheduleRefresh();
-  }, delay);
+  }, nextRefreshMs());
 }
 (async () => {
+  const stateReq = fetch("/api/state"); // 與個人設定同時抓，不排隊等
+  stateReq.catch(() => {});             // 失敗由 load() 處理
   if (!(await loadMe()) && urlCode && storedCode && urlCode !== storedCode) {
     code = storedCode;
     if (await loadMe())
@@ -2867,7 +2843,7 @@ function scheduleRefresh() {
   if (profile && code) storeCode(code);
   await refreshPushState();
   renderNotify();
-  await load(false);
+  await load(false, stateReq);
   const qt = new URLSearchParams(location.search).get("tab");
   if (["stats", "analysis", "notify", "health", "me"].includes(qt)) show(qt === "me" ? "notify" : qt);
   scheduleRefresh();
@@ -2877,20 +2853,28 @@ function scheduleRefresh() {
 })();
 </script></body></html>`;
 
+let pageTag = null;
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/" && request.method === "GET")
-      return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60" } });
+    if (url.pathname === "/" && request.method === "GET") {
+      // 頁面沒改版就回 304，重開不用再下載整頁
+      pageTag ||= (await sha256hex(PAGE)).slice(0, 16);
+      const headers = { "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "public, max-age=60", "ETag": `"${pageTag}"` };
+      return (request.headers.get("If-None-Match") || "").includes(pageTag)
+        ? new Response(null, { status: 304, headers }) : new Response(PAGE, { headers });
+    }
     if (url.pathname === "/api/state" && request.method === "GET") {
       const state = await store(env).get("state", "json") || { streams: {}, periods: {} };
       return Response.json({ ...state, bot_username: env.TG_BOT_USERNAME || null },
         { headers: { "Cache-Control": "public, max-age=5" } });
     }
     if (url.pathname === "/api/analysis" && request.method === "GET") {
-      const analysis = await store(env).get("analysis", "json");
-      return Response.json({ ok: !!analysis, analysis },
-        { headers: { "Cache-Control": "public, max-age=60" } });
+      // 約 280KB，直接轉出已存的 JSON 字串，不解析再序列化（省 CPU 額度）
+      const raw = await store(env).get("analysis");
+      return new Response(`{"ok":${!!raw},"analysis":${raw || null}}`,
+        { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=60" } });
     }
     if (url.pathname === "/api/health-check" && request.method === "GET")
       return handleHealthCheck(env);
