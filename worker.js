@@ -1196,8 +1196,8 @@ const PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <title>彩球監測通知站</title>
 <meta name="description" content="16 種大小單雙 streak 即時監控、統計、回測策略模擬，每個人各自設定通知門檻並串接自己的 Discord/LINE/Telegram/WhatsApp。18+ 統計娛樂，無正期望規律。">
 <style>
-:root{color-scheme:light dark;--bg:#f3f6fb;--surface:#fff;--surface-alt:#eef2f8;--text:#152238;--dim:#64748f;--border:#e1e8f2;--accent:#1d5fd6;--on-accent:#fff;--radius:16px;--good:#0e8a5f;--bad:#d92d20;--big:#1e4f9c;--small:#0e8a5f;--odd:#1e4f9c;--even:#0e8a5f;--alert:#d92d20;--alert-bg:#fef1f0;--ball:#1d2a3d;--ball-text:#fff}
-@media(prefers-color-scheme:dark){:root{--bg:#0d1420;--surface:#16202f;--surface-alt:#1d2a3d;--text:#eaf0f8;--dim:#93a5bc;--border:#263449;--accent:#4d8dff;--good:#2fbf8f;--bad:#ff5a4e;--big:#5b9bff;--small:#2fbf8f;--odd:#5b9bff;--even:#2fbf8f;--alert:#ff3b30;--alert-bg:#2b1416;--ball:#e8eef6;--ball-text:#131c28}}
+:root{color-scheme:light dark;--bg:#f3f6fb;--surface:#fff;--surface-alt:#eef2f8;--text:#152238;--dim:#64748f;--border:#e1e8f2;--accent:#1d5fd6;--on-accent:#fff;--radius:16px;--good:#0e8a5f;--bad:#d92d20;--big:#d92d20;--small:#2563eb;--odd:#b54708;--even:#7c3aed;--alert:#d92d20;--alert-bg:#fef1f0;--ball:#1d2a3d;--ball-text:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1420;--surface:#16202f;--surface-alt:#1d2a3d;--text:#eaf0f8;--dim:#93a5bc;--border:#263449;--accent:#4d8dff;--good:#2fbf8f;--bad:#ff5a4e;--big:#ff5a4e;--small:#5b9bff;--odd:#ffb224;--even:#b78cff;--alert:#ff3b30;--alert-bg:#2b1416;--ball:#e8eef6;--ball-text:#131c28}}
 *{box-sizing:border-box}body{font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;font-variant-numeric:tabular-nums}
 main{max-width:1024px;margin:auto;padding:0 16px 48px}
 button,select,summary,input:not([type=checkbox]){min-height:36px}
@@ -1254,7 +1254,7 @@ tr.sel{background:var(--surface-alt)}tr.clickable{cursor:pointer}
 .meta{color:var(--dim);font-size:13px;line-height:1.65}
 .small{font-size:12px;color:var(--dim);line-height:1.65}
 .badge{display:inline-block;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:700;color:#fff;vertical-align:middle;margin-left:8px}
-.badge.alert{background:var(--alert)}.badge.near{background:var(--accent)}.badge.strat{background:var(--accent);color:var(--on-accent)}.badge.dim{background:var(--surface-alt);color:var(--dim)}
+.badge.alert{background:var(--alert)}.badge.near{background:var(--odd)}.badge.strat{background:var(--accent);color:var(--on-accent)}.badge.dim{background:var(--surface-alt);color:var(--dim)}
 ul.rows{list-style:none;margin:8px 0 0;padding:0}
 ul.rows>li{padding:10px 0;border-top:1px solid var(--border)}
 ul.rows>li:first-child{border-top:0}
@@ -1373,7 +1373,7 @@ function ball(v, size) {
   return '<span class="ball ' + (size || "") + '" style="background:' + valueColor(v) + '">' + esc(v || "和") + "</span>";
 }
 function progress(v, max, alert, warn) {
-  const color = alert ? "var(--alert)" : "var(--accent)";
+  const color = alert ? "var(--alert)" : warn ? "var(--odd)" : "var(--accent)";
   return '<div class="progress" aria-hidden="true"><i style="width:' +
     Math.min(100, max ? v / max * 100 : 0) + "%;background:" + color + '"></i></div>';
 }
@@ -1697,11 +1697,11 @@ function renderLive() {
         " 期 · 連續交替 " + s.alt + ' 期</p><div style="margin-top:6px">' +
         progress(s.best, TH, s.alert, warn) + "</div></div>" +
         '<span style="flex:none;font-size:18px;font-weight:900' +
-        (s.alert ? ";color:var(--alert)" : "") + '">' + s.best +
+        (s.alert ? ";color:var(--alert)" : warn ? ";color:var(--odd)" : "") + '">' + s.best +
         '<span style="font-size:14px;font-weight:400;color:var(--dim)">/' + TH + "</span></span></li>";
     }).join("") + "</ul>";
   const rankCard = card(displayed.length + " 種目前 streak",
-            "依最長排序 · 連 " + TH + " 期以上紅色警示", rankBody, "streak-rank");
+            "依最長排序 · 紅色通知中 · 橘色接近警示", rankBody, "streak-rank");
   // 16 種目前 streak 移到最上面（使用者 2026-12-24 定版）：第一眼看到，KPI/策略/期號在後。
   let h = rankCard + kpiHtml + sigCard + gamesCard;
   // 監測卡摺疊
@@ -2554,7 +2554,7 @@ function renderNotify() {
     '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
     '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">通知門檻（連續幾期）</p>' +
     seg("我的通知門檻期數", [3,4,5,6,7,8,9,10,11,12].map(x => [x, "連 " + x + " 期"]), d.threshold, "threshold") + "</div>" +
-    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">接近警示（幾期起標示）</p>' +
+    '<div><p style="margin:0 0 6px;font-size:14px;font-weight:700">接近警示（幾期起標橘色）</p>' +
     seg("接近警示期數",
         Array.from({ length: Math.max(1, d.threshold - 2) }, (_, i) => i + 2)
           .map(x => [x, "≥" + x + " 期"]),
