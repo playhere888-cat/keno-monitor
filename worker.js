@@ -2976,9 +2976,17 @@ export default {
         ? new Response(null, { status: 304, headers }) : new Response(PAGE, { headers });
     }
     if (url.pathname === "/api/state" && request.method === "GET") {
-      const state = await store(env).get("state", "json") || { streams: {}, periods: {} };
-      return Response.json({ ...state, bot_username: env.TG_BOT_USERNAME || null },
-        { headers: { "Cache-Control": "public, max-age=5" } });
+      // 原始 JSON 字串直接轉出（不解析再序列化）＋ETag：沒新期回 304 省流量
+      const raw = await store(env).get("state");
+      const tag = raw ? (await sha256hex(raw)).slice(0, 16) : "empty";
+      const headers = { "Content-Type": "application/json",
+        "Cache-Control": "public, max-age=5", "ETag": `"${tag}"` };
+      if ((request.headers.get("If-None-Match") || "").includes(tag))
+        return new Response(null, { status: 304, headers });
+      const body = raw
+        ? raw.slice(0, -1) + `,"bot_username":${JSON.stringify(env.TG_BOT_USERNAME || null)}}`
+        : JSON.stringify({ streams: {}, periods: {}, bot_username: env.TG_BOT_USERNAME || null });
+      return new Response(body, { headers });
     }
     if (url.pathname === "/api/analysis" && request.method === "GET") {
       // 約 280KB，直接轉出已存的 JSON 字串，不解析再序列化（省 CPU 額度）

@@ -6,7 +6,7 @@
 （PUBLIC_COLLECTOR_TOKEN，chmod 600），Worker KV 只存 SHA-256 hash，
 使用者不用兩邊對字串、不用安全頁連接器。token 缺失時靜默跳過。
 PUBLIC_WORKER_URL 可由 notify_secrets.env 覆寫，預設正式站。"""
-import gzip, json, sys, urllib.request, urllib.error
+import gzip, hashlib, json, sys, time, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,6 +16,7 @@ from notify_channels import load_secrets
 import monitor as mon
 
 DEFAULT_URL = "https://keno-monitor.playhere888.workers.dev"
+HOST = "keno-monitor.playhere888.workers.dev"
 TAIPEI = timezone(timedelta(hours=8))
 LENGTHS = list(range(3, 10))  # 空間版回測連 3–9
 TIME_WINDOWS = [(7, "一週", "week"), (30, "一個月", "month"),
@@ -47,10 +48,14 @@ def _seqs(rows_by_game):
             continue
         chrono = list(reversed(rows))
         sums = [sum(r["numbers"]) for r in chrono]
+        gaps = [mon.period_gap(chrono[i - 1]["period"], chrono[i]["period"], gid)
+                if i else False for i in range(len(chrono))]
         for metric in g["metrics"]:
             for kind in ("size", "parity"):
                 seq = []
-                for r, sm in zip(chrono, sums):
+                for r, sm, gap in zip(chrono, sums, gaps):
+                    if gap:  # 缺期斷 streak，同 monitor.build_history
+                        seq.append(None)
                     if metric == "sum":
                         if sm == 810:
                             seq.append(None)
@@ -160,13 +165,21 @@ def _today(rows_by_game, seqs, updated_at):
         games.append({"game": gid, "name": g["name"], "count": count,
                       "firstTime": first, "lastTime": last,
                       "estimated": estimated})
+    stream_stats = {}
     today_seqs = {}
     for st in mon.STREAMS:
+        seq = seqs.get(st["id"], [])
         n = counts.get(st["game"], 0)
-        today_seqs[st["id"]] = seqs.get(st["id"], [])[-n:] if n else []
+        tseq = seq[-n:] if n else []
+        today_seqs[st["id"]] = tseq
+        ws = mon.window_stats(tseq, st["kind"], max(len(tseq), 1))
+        stream_stats[st["id"]] = {"n": ws["n"], "counts": ws["counts"],
+            "longest_same": ws["longest_same"],
+            "longest_same_val": ws["longest_same_val"],
+            "longest_alt": ws["longest_alt"]}
     win = _window(today_seqs, "當日", 0, lambda seq, st: seq)
     return {"date": today.isoformat(), "computedAt": updated_at,
-            "games": games, "streamStats": win["streamStats"],
+            "games": games, "streamStats": stream_stats,
             "streakSame": win["combinedSame"], "streakAlt": win["combinedAlt"]}
 
 def _downsample(curve, points=60):
@@ -230,7 +243,7 @@ def _simulator(strat):
                 sid: {n: _encode_episodes(v) for n, v in by_n.items()}
                 for sid, by_n in (sim.get("episodes_per_stream") or {}).items()}}
 
-def slim(s, rows_by_game=None):
+def slim(s, rows_by_game=None, include_analysis=True):
     streams = {}
     for sid, st in (s.get("streams") or {}).items():
         streams[sid] = {k: st.get(k) for k in
@@ -252,23 +265,25 @@ def slim(s, rows_by_game=None):
            "streams": streams, "backtest": bt, "v": 2}
     if rows_by_game:
         seqs = _seqs(rows_by_game)
-        windows = []
-        for days, label, wlabel in TIME_WINDOWS:
-            windows.append(_window(
-                seqs, label, days,
-                lambda seq, st, w=wlabel: seq[-mon.window_draws(st["game"], w):]))
         out["today"] = _today(rows_by_game, seqs, s.get("updated_at"))
         # 分析彙總分拆：訪客開統計/分析分頁才載（/api/analysis），
         # 即時監控只載 live 部分，省流量與 KV 讀取量。
-        out["analysis"] = {
-            "windows": windows,
-            "periodWindows": [
-                _window(seqs, f"近 {p:,} 期", 0,
-                        lambda seq, st, p=p: seq[-p:]) | {"periods": p}
-                for p in PERIOD_PRESETS],
-            "strategy": _strategy(s.get("strategy")),
-            "simulator": _simulator(s.get("strategy")),
-            "computed_at": s.get("updated_at")}
+        # windows 只在附 analysis 時才算（live 每推重算白做約 0.2 秒，2026-12-24 修）
+        if include_analysis:
+            windows = []
+            for days, label, wlabel in TIME_WINDOWS:
+                windows.append(_window(
+                    seqs, label, days,
+                    lambda seq, st, w=wlabel: seq[-mon.window_draws(st["game"], w):]))
+            out["analysis"] = {
+                "windows": windows,
+                "periodWindows": [
+                    _window(seqs, f"近 {p:,} 期", 0,
+                            lambda seq, st, p=p: seq[-p:]) | {"periods": p}
+                    for p in PERIOD_PRESETS],
+                "strategy": _strategy(s.get("strategy")),
+                "simulator": _simulator(s.get("strategy")),
+                "computed_at": s.get("updated_at")}
     return out
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -279,6 +294,7 @@ def report(obj):
     line = json.dumps(obj)
     print(line)
     try:
+        from datetime import datetime, timezone
         log = Path(__file__).resolve().parent / "push.log"
         with log.open("a", encoding="utf-8") as f:
             f.write(datetime.now(timezone.utc).isoformat() + " " + line + "\n")
@@ -300,7 +316,29 @@ def main():
             rows = json.loads(gzip.decompress(hist_file.read_bytes()).decode())
     except Exception:
         rows = None
-    payload = gzip.compress(json.dumps(slim(state, rows), ensure_ascii=False).encode())
+    # 額度優化（2026-12-24）：只在開新期/資料變了才推送。指紋=期號+16種
+    # streak+最新開獎；沒變不推不派送，心跳每 15 分鐘推一次防漏（Worker 端
+    # unchanged 也不寫）。analysis 彙總約 30 分鐘附一次。斯洛伐克 2 分鐘一期，
+    # 全源正常時幾乎每推必變、即時性不退步；停開/來源故障時段省下空推。
+    here = Path(__file__).resolve().parent
+    live = slim(state, rows, include_analysis=False)
+    fingerprint = hashlib.sha256(json.dumps(
+        [live.get("periods"), live.get("streams"), live.get("latest")],
+        ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    meta_file = here / ".push_meta.json"
+    try:
+        meta = json.loads(meta_file.read_text())
+    except Exception:
+        meta = {}
+    now_ts = time.time()
+    unchanged = meta.get("fingerprint") == fingerprint
+    heartbeat_due = now_ts - float(meta.get("last_push_ts") or 0) >= 900
+    if unchanged and not heartbeat_due:
+        report({"public_push": "skipped_unchanged"})
+        return 0
+    include_analysis = now_ts - float(meta.get("last_analysis_ts") or 0) >= 1800
+    body_obj = slim(state, rows, include_analysis=include_analysis) if include_analysis else live
+    payload = gzip.compress(json.dumps(body_obj, ensure_ascii=False).encode())
     req = urllib.request.Request(url + "/api/collector/state",
         data=payload,
         headers={"Content-Type": "application/json",
@@ -310,8 +348,18 @@ def main():
         method="POST")
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as r:
+            body_text = r.read().decode("utf-8", "replace")
+            meta["fingerprint"] = fingerprint
+            meta["last_push_ts"] = now_ts
+            if include_analysis:
+                meta["last_analysis_ts"] = now_ts
+            try:
+                meta_file.write_text(json.dumps(meta))
+            except Exception:
+                pass
             report({"public_push": "ok", "bytes": len(payload),
-                    "body": r.read().decode("utf-8", "replace")[:200]})
+                    "unchanged": unchanged, "analysis": include_analysis,
+                    "body": body_text[:200]})
     except urllib.error.HTTPError as e:
         report({"public_push": f"http_{e.code}", "bytes": len(payload),
                 "body": e.read().decode("utf-8", "replace")[:200]})

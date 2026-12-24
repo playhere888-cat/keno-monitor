@@ -48,3 +48,11 @@ assert len(eps) == 2, eps  # 1 字元/episode 精簡編碼
 payload = gzip.compress(json.dumps(out, ensure_ascii=False).encode())
 assert len(payload) < 200_000
 print(f"SLIM TESTS PASS (synthetic payload gzip {len(payload)} bytes)")
+
+# live 不附 analysis 時不算 windows、today 照常；缺期斷 streak
+live = push_state.slim(state, {"oregon": rows(400)}, include_analysis=False)
+assert "analysis" not in live and live["today"]["games"][0]["count"] > 0
+_gap_rows = [{"time": "22:56", "period": p, "numbers": list(range(61, 81)), "super": 50}
+             for p in ("103", "102", "100")]
+assert push_state._seqs({"oregon": _gap_rows})["oregon.sum.size"] == ["大", None, "大", "大"]
+print("SLIM GAP+LIVE PASS")

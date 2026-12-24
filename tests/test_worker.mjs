@@ -434,6 +434,14 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     { headers: { "If-None-Match": "W/" + tag } }), env);
   assert.equal(cached.status, 304);
   assert.equal(await cached.text(), "");
+  // /api/state ETag：沒新期回 304、bot_username 仍注入
+  const st1 = await worker.fetch(req("/api/state"), env);
+  const stTag = st1.headers.get("ETag");
+  assert.ok(stTag, "state 有 ETag");
+  assert.ok("bot_username" in await st1.json(), "state 帶 bot_username");
+  const st2 = await worker.fetch(new Request("https://x/api/state",
+    { headers: { "If-None-Match": stTag } }), env);
+  assert.equal(st2.status, 304, "state 沒變回 304");
   console.log("COUNTDOWN REFRESH TESTS PASS");
 }
 
