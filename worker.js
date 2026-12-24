@@ -2492,7 +2492,8 @@ function channelCard(name) {
     '<button type="button" class="btn alt ml-auto" data-test="' + name +
     '" aria-label="送測試通知到我的 ' + CH_LABEL[name] + '">送一則測試</button></div>';
   if (on) {
-    h += '<p class="small" style="margin-top:8px">' + esc(CH_HELP[name]) + "</p>";
+    h += '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--dim)">串接說明</summary>' +
+      '<p class="small" style="margin-top:6px">' + esc(CH_HELP[name]) + "</p></details>";
     if (name === "inapp") h += pwaGuideHtml() + pushControlHtml();
     if (name === "telegram" && botUsername)
       h += '<p class="small">共用 bot：<a href="https://t.me/' + esc(botUsername) + '">@' +
@@ -2540,15 +2541,21 @@ function renderNotify() {
   const displayCount = CATALOG.filter(([id]) =>
     d.streamModes[id] === "both" || d.streamModes[id] === "display").length;
   const grouped = GAMES.map(g => {
-    const chips = CATALOG.filter(([id]) => id.startsWith(g.id + ".")).map(([id, name]) => {
-      const label = name.replace(g.name + " ", "");
-      return chip(label, null, notifyIds.includes(id), "stream", id);
-    }).join("");
-    return '<div class="flex" style="align-items:center"><span style="width:112px;flex:none;font-size:14px;font-weight:700">' +
-      esc(g.name) + "</span>" + chips + "</div>";
+    const items = CATALOG.filter(([id]) => id.startsWith(g.id + "."));
+    const row = (kind, label) => '<div class="flex" style="align-items:center">' +
+      '<span style="width:40px;flex:none;font-size:12px;font-weight:700;color:var(--dim)">' + label + "</span>" +
+      items.map(([id, name]) => chip(name.replace(g.name + " ", ""), null,
+        kind === "stream" ? notifyIds.includes(id)
+          : d.streamModes[id] === "both" || d.streamModes[id] === "display",
+        kind, id)).join("") + "</div>";
+    return '<div style="display:grid;gap:6px">' +
+      '<div class="flex" style="align-items:center"><span style="font-size:14px;font-weight:900">' +
+      esc(g.name) + '</span><button type="button" class="chip" data-gameall="' + g.id +
+      '" aria-label="' + esc(g.name) + ' 全部通知與顯示">全選</button></div>' +
+      row("stream", "通知") + row("streamdisplay", "顯示") + "</div>";
   }).join("");
   let h = card("我的通知", "這台裝置的設定，別人看不到也改不了",
-    '<p class="small" style="margin-top:4px">不用帳號，打開直接改、自動儲存。憑證只存在伺服器並遮罩，不要貼到聊天或公開處。</p>' +
+    '<p class="small" style="margin-top:4px">打開直接改、自動儲存；憑證遮罩保存，不要貼到聊天或公開處。</p>' +
     '<div style="margin-top:12px;display:grid;gap:16px">' +
     '<p class="sec-head">① 門檻與模式</p>' +
     '<div class="flex">' + chip("接收個人通知", d.enabled ? "開啟中" : "關閉", d.enabled, "toggle", "enabled") + "</div>" +
@@ -2575,56 +2582,33 @@ function renderNotify() {
     (!d.modeSame && !d.modeAlt && !d.strategyEnabled
       ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">兩種模式都關閉且策略訊號未開：你不會收到任何通知。</p>' : "") +
     "</div>" +
-    '<div class="flex" style="align-items:center"><label class="f" for="f-cap">每日上限（防洗版）</label>' +
-    '<input id="f-cap" type="number" min="1" max="200" value="' + d.dailyCap + '" style="width:110px">' +
-    chip("達門檻後每期都通知", d.continueNotify ? "延續每期" : "只首次觸發",
-         d.continueNotify, "toggle", "continueNotify") + "</div>" +
-    '<p class="sec-head">② 種別</p>' +
-    '<div><div class="flex" style="margin-bottom:6px"><p style="margin:0;font-size:14px;font-weight:700">要通知的彩球（' +
-    notifyIds.length + '/16 種）</p>' +
-    '<button type="button" class="chip" data-act="streams-all" aria-label="我的通知種別全部選取">全部</button>' +
-    '<button type="button" class="chip" data-act="streams-none" aria-label="我的通知種別全部清除">清除</button></div>' +
-    '<div style="display:grid;gap:12px">' + grouped + "</div>" +
+    '<p class="sec-head">② 種別（通知 ' + notifyIds.length + '/16 · 顯示 ' + displayCount + '/16）</p>' +
+    '<div><div class="flex" style="margin-bottom:8px">' +
+    '<button type="button" class="chip" data-allmode="both" aria-label="全部種別通知與顯示">全部通知+顯示</button>' +
+    '<button type="button" class="chip" data-allmode="notify" aria-label="全部種別只通知">全部只通知</button>' +
+    '<button type="button" class="chip" data-allmode="display" aria-label="全部種別只顯示">全部只顯示</button>' +
+    '<button type="button" class="chip" data-allmode="off" aria-label="全部種別關閉">全關</button></div>' +
+    '<div style="display:grid;gap:14px">' + grouped + "</div>" +
     (notifyIds.length === 0
-      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有選任何種別：你不會收到任何通知。</p>' : "") +
+      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有選任何通知種別：你不會收到任何通知。</p>' : "") +
+    (displayCount === 0
+      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有任何種別顯示在即時監控。</p>' : "") +
     "</div>" +
     '<div style="border-top:1px solid var(--border);padding-top:12px;display:grid;gap:10px">' +
     '<p class="sec-head">③ 接收管道</p>' +
-    '<p style="margin:0;font-size:14px;font-weight:700">選在哪收到（改了設定下方會出現儲存列）</p>' +
+    '<p style="margin:0;font-size:14px;font-weight:700">選在哪收到</p>' +
     CHANNELS.map(channelCard).join("") +
     (Object.values(draftChannels).every(v => !v)
       ? '<p style="font-size:14px;color:var(--alert)">沒有開啟任何接收管道：達門檻也不會送到任何地方（紀錄仍會保留供查詢）。</p>' : "") +
     "</div></div>");
-  // 顯示/通知選擇
-  const modeOptions = [["both", "兩者"], ["display", "只顯示"], ["notify", "只通知"], ["off", "都不"]];
-  h += card("彩球顯示／通知選擇",
-    "顯示 " + displayCount + "/16 種 · 通知 " + notifyIds.length + "/16 種",
-    '<p class="small" style="margin-top:4px">每種分開選：兩者＝顯示也通知、只顯示＝看得到不通知、只通知＝即時監控（含下方監測卡）不顯示但照樣通知進紀錄、都不＝不顯示也不通知。統計／分析（回測·策略·模擬）是分析工具，仍含全部 16 種。</p>' +
-    '<div class="flex" style="margin-top:12px">' +
-    modeOptions.map(([m, label]) =>
-      '<button type="button" class="chip" data-allmode="' + m + '" aria-label="全部種別設為' +
-      label + '">全部' + label + "</button>").join("") + "</div>" +
-    '<div style="margin-top:16px;display:grid;gap:20px">' +
-    GAMES.map(g => '<div><p style="margin:0 0 8px;font-size:14px;font-weight:900">'  + esc(g.name) +
-      '</p><div style="display:grid;gap:12px">' +
-      CATALOG.filter(([id]) => id.startsWith(g.id + ".")).map(([id, name]) =>
-        '<div class="flex" style="align-items:center"><p style="margin:0;width:112px;flex:none;font-size:14px;font-weight:700">' +
-        esc(name.replace(g.name + " ", "")) + "</p>" +
-        '<div class="seg" role="group" aria-label="' + esc(name) + ' 顯示通知模式">' +
-        modeOptions.map(([m, label]) =>
-          '<button type="button" aria-pressed="' + (d.streamModes[id] === m) +
-          '" class="' + (d.streamModes[id] === m ? "on" : "") +
-          '" data-streammode="' + id + ":" + m + '">' + label + "</button>").join("") +
-        "</div></div>").join("") +
-      "</div></div>").join("") + "</div>" +
-    (notifyIds.length === 0
-      ? '<p style="margin-top:12px;font-size:14px;color:var(--alert)">目前沒有任何種別會通知（全部只顯示或都不）。</p>' : "") +
-    (displayCount === 0
-      ? '<p style="margin-top:6px;font-size:14px;color:var(--alert)">目前沒有任何種別會顯示在即時監控（含下方監測卡）。</p>' : ""));
   // 換手機備份/取消訂閱：藏進階摺疊，不擋主要流程
   h += card(null, null,
-    '<details' + (confirmDelete ? " open" : "") + '><summary style="cursor:pointer;font-size:14px;font-weight:700;color:var(--dim)">進階：換手機備份／取消訂閱</summary>' +
-    '<p class="small" style="margin-top:8px">換手機或清除瀏覽資料前，複製備份連結到新手機開啟，就能接回這份設定。連結不要傳給別人。</p>' +
+    '<details id="notify-advanced"' + (confirmDelete ? " open" : "") + '><summary style="cursor:pointer;font-size:14px;font-weight:700;color:var(--dim)">④ 進階：每日上限／延續／換手機備份／取消訂閱</summary>' +
+    '<div class="flex" style="align-items:center;margin-top:10px"><label class="f" for="f-cap">每日上限（防洗版）</label>' +
+    '<input id="f-cap" type="number" min="1" max="200" value="' + d.dailyCap + '" style="width:110px">' +
+    chip("達門檻後每期都通知", d.continueNotify ? "延續每期" : "只首次觸發",
+         d.continueNotify, "toggle", "continueNotify") + "</div>" +
+    '<p class="small" style="margin-top:8px">換手機前複製備份連結到新手機開啟，接回這份設定。連結不要傳給別人。</p>' +
     '<div class="flex" style="margin-top:8px">' +
     '<button type="button" class="btn alt" data-act="link">複製備份連結（換手機用）</button>' +
     (confirmDelete
@@ -2649,7 +2633,7 @@ function renderNotify() {
   ).join(" · ");
   h += card(null, null,
     '<p style="margin:0 0 6px;font-size:14px;font-weight:700">我的通知紀錄</p>' +
-    '<p class="small" style="margin:0 0 6px">站內紀錄只出現在這裡，不會推到 Muse 聊天或手機；開著頁面即時更新。</p>' +
+    '<p class="small" style="margin:0 0 6px">只在這裡看，不會推到 Muse 聊天；開著頁面即時更新。</p>' +
     (deliveries.length
       ? '<ul class="rows">' + deliveries.map((x, i) =>
           '<li' + (flashRecord && i === 0 ? ' class="flash"' : "") +
@@ -2869,25 +2853,19 @@ document.addEventListener("click", async e => {
       ? (m === "both" ? "display" : "off") : (m === "display" ? "both" : "notify");
     return renderNotify();
   }
-  if (ds.act === "streams-all") {
-    for (const [id] of CATALOG)
-      if (draft.streamModes[id] === "display") draft.streamModes[id] = "both";
-      else if (draft.streamModes[id] === "off") draft.streamModes[id] = "notify";
+  if (ds.streamdisplay) {
+    const id = ds.streamdisplay, m = draft.streamModes[id];
+    draft.streamModes[id] = (m === "both" || m === "display")
+      ? (m === "both" ? "notify" : "off") : (m === "notify" ? "both" : "display");
     return renderNotify();
   }
-  if (ds.act === "streams-none") {
+  if (ds.gameall) {
     for (const [id] of CATALOG)
-      if (draft.streamModes[id] === "both") draft.streamModes[id] = "display";
-      else if (draft.streamModes[id] === "notify") draft.streamModes[id] = "off";
+      if (id.startsWith(ds.gameall + ".")) draft.streamModes[id] = "both";
     return renderNotify();
   }
   if (ds.allmode) {
     for (const [id] of CATALOG) draft.streamModes[id] = ds.allmode;
-    return renderNotify();
-  }
-  if (ds.streammode) {
-    const [id, m] = ds.streammode.split(":");
-    if (draft.streamModes[id] !== undefined) draft.streamModes[id] = m;
     return renderNotify();
   }
   if (ds.channel) { draftChannels[ds.channel] = !draftChannels[ds.channel]; return renderNotify(); }

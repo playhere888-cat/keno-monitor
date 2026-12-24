@@ -272,7 +272,11 @@ for (const width of WIDTHS) {
   await page.locator('#tabs button[data-tab="notify"]').click(); await page.waitForTimeout(700);
   const firstNotify = await page.locator("#view-notify").innerText();
   ok(firstNotify.includes("① 門檻與模式") && firstNotify.includes("② 種別") &&
-     firstNotify.includes("③ 接收管道") &&
+     firstNotify.includes("③ 接收管道") && firstNotify.includes("④ 進階") &&
+     firstNotify.indexOf("①") < firstNotify.indexOf("②") &&
+     firstNotify.indexOf("②") < firstNotify.indexOf("③") &&
+     firstNotify.indexOf("③") < firstNotify.indexOf("④") &&
+     !firstNotify.includes("彩球顯示／通知選擇") &&
      firstNotify.includes("通知門檻（連續幾期）") &&
      !firstNotify.includes("建立我的通知") && !firstNotify.includes("個人碼") &&
      !firstNotify.includes("找回"),
@@ -331,8 +335,8 @@ for (const width of WIDTHS) {
   await page.locator('button[data-test="inapp"]').click(); await page.waitForTimeout(900);
   const notifyText = await page.locator("#view-notify").innerText();
   ok(notifyText.includes("站內紀錄") && !notifyText.includes("站內／Muse 聊天") &&
-     notifyText.includes("鎖屏也會像 App 一樣跳通知") && notifyText.includes("手機 Discord 跳通知"),
-     `[${width}] 站內標籤不誤導（只記本頁）`);
+     notifyText.includes("串接說明"),
+     `[${width}] 站內標籤不誤導（只記本頁）、管道說明摺疊`);
   const recBox = await page.locator("#notify-records").boundingBox();
   const vpH = page.viewportSize().height;
   ok(recBox && recBox.y > -50 && recBox.y < vpH &&
@@ -345,7 +349,7 @@ for (const width of WIDTHS) {
   await page.waitForTimeout(3800);
   bs = await barState();
   ok(!bs.toast, `[${width}] 測試訊息自動消失`);
-  await page.locator("#view-notify details summary").click(); await page.waitForTimeout(150);
+  await page.locator("#notify-advanced summary").click(); await page.waitForTimeout(150);
   await clickText(page, "複製備份連結"); await page.waitForTimeout(200);
   const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "");
   ok(clip.includes("code=k"), `[${width}] 進階備份連結複製`);
@@ -364,13 +368,17 @@ for (const width of WIDTHS) {
   await page.waitForTimeout(400);
   ok((await page.locator("#view-notify").innerText()).includes("通知門檻（連續幾期）"),
      `[${width}] 壞連結後重開設定還在`);
-  // 顯示/通知模式切換
+  // 種別合併：通知/顯示兩排開關＋彩種全選＋全部一鍵（無重複種別卡）
+  await page.locator('button[data-streamdisplay="oregon.sum.size"]').click(); await page.waitForTimeout(150);
+  await page.locator('button[data-gameall="oregon"]').click(); await page.waitForTimeout(150);
   await page.locator('button[data-allmode="display"]').click(); await page.waitForTimeout(150);
   await page.locator('button[data-allmode="both"]').click(); await page.waitForTimeout(150);
+  ok(!(await page.locator("#view-notify").innerText()).includes("彩球顯示／通知選擇"),
+     `[${width}] 種別顯示/通知合併一處`);
   await checkPage(page, width, "通知設定");
   if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true });
     await page.screenshot({ path: path.join(SHOTS, `notify-${width}.png`), fullPage: false }); }
-  await page.locator("#view-notify details summary").click(); await page.waitForTimeout(150);
+  await page.locator("#notify-advanced summary").click(); await page.waitForTimeout(150);
   await clickText(page, "取消訂閱"); await clickText(page, "確定取消訂閱");
   await page.waitForTimeout(300);
   ok((await page.locator("#view-notify").innerText()).includes("已取消這台裝置的通知設定"),

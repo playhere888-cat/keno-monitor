@@ -201,10 +201,12 @@ try {
     "站內管道須標明只記本頁、不推 Muse 聊天");
   assert.ok(!page.includes("站內／Muse 聊天"), "不得再標「站內／Muse 聊天」誤導");
   assert.ok(!page.includes("建立我的通知") && !page.includes("個人碼") &&
-    page.includes("ensureProfile") && page.includes("進階：換手機備份"),
+    page.includes("ensureProfile") && page.includes("④ 進階"),
     "公開版無帳號入口：自動裝置身分、備份藏進階");
   assert.ok(!page.includes("localStorage.removeItem(codeKey);\n    startMsg"),
     "loadMe 不得因讀不到就清掉本機裝置身分");
+  assert.ok(!page.includes("彩球顯示／通知選擇") && page.includes("streamdisplay") &&
+    page.includes("④ 進階"), "種別顯示/通知合併一處、進階摺疊");
   assert.ok(page.includes("notify-records") && page.includes("scrollIntoView"),
     "站內測試後須捲到紀錄區讓使用者當下確認");
   assert.ok(!page.includes("sp6688"), "無投注站連結");
@@ -214,7 +216,7 @@ try {
   for (const block of ["即時監控", "統計", "分析", "通知設定", "健康檢查",
       "策略訊號", "5 遊戲最新期號", "監測卡", "當日統計", "數據能提供多久",
       "連幾期，下一期反轉率", "策略回測", "模擬下單計算", "資金曲線",
-      "彩球顯示／通知選擇", "我的通知紀錄", "判定與來源", "警語聲明與著作財產權"])
+      "我的通知紀錄", "判定與來源", "警語聲明與著作財產權"])
     assert.ok(page.includes(block), "頁面缺區塊：" + block);
   // gzip collector + analysis 分拆
   const gzState = { periods: { oregon: "9" }, streams: {
