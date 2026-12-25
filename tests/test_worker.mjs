@@ -520,8 +520,11 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     const push = async (state, ctx) => (await worker.fetch(new Request("https://x/api/collector/state", { method: "POST",
       headers: { Authorization: "Bearer " + TOKEN }, body: JSON.stringify(state) }), env, ctx)).json();
     const prof = () => kv.has("me:u") ? JSON.parse(kv.get("me:u")) : null;
+    const retryDue = () => { const p = prof(); if (p?.retry)
+      for (const r of Object.values(p.retry)) r.nextAttemptAt = 0;
+      if (p) kv.set("me:u", JSON.stringify(p)); };
     const count = h => calls.filter(c => c.host === h).length;
-    return { kv, env, calls, push, prof, count };
+    return { kv, env, calls, push, prof, count, retryDue };
   }
   try {
     const all = { inapp: { enabled: true }, discord: DISCORD, line: LINE, telegram: TG };
@@ -532,7 +535,12 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     assert.deepEqual([t.count("discord"), t.count("line"), t.count("telegram")], [2, 1, 1], "失敗馬上補一次");
     assert.equal(t.prof().deliveries[0].results.discord, "failed");
     assert.deepEqual(t.prof().retry.discord.keys, ["oregon.sum.size|連續一樣|2"]);
-    down = false;
+    // 退避未到期：collector 再推也不重打 Discord
+    assert.ok(t.prof().retry.discord.nextAttemptAt > Date.now(), "補送排程退避 1 分鐘");
+    await t.push(st("2", "2"));
+    assert.equal(t.count("discord"), 2, "退避期內不補送");
+    assert.ok(t.prof().retry.discord, "退避中補送保留不遺失");
+    down = false; t.retryDue();
     await t.push(st("2", "2")); // 台灣開新期，Oregon 那次命中仍成立
     assert.deepEqual([t.count("discord"), t.count("line"), t.count("telegram")], [3, 1, 1], "只補送失敗的管道");
     assert.equal(t.prof().deliveries.length, 1);
@@ -545,7 +553,7 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     down = true;
     t = setup({ channels: { discord: DISCORD } }, h => h === "discord" && down ? [500, {}] : null);
     await t.push(st("2", "1")); const n = t.calls.length;
-    down = false;
+    down = false; t.retryDue();
     await t.push(st("3", "1", 1));
     assert.equal(t.calls.length, n + 1, "中斷後仍補送");
     assert.equal(t.prof().retry, undefined);
@@ -554,7 +562,7 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     down = true;
     t = setup({ channels: { discord: DISCORD } }, h => h === "discord" && down ? [500, {}] : null);
     await t.push(st("2", "1")); const n2 = t.calls.length;
-    down = false;
+    down = false; t.retryDue();
     const hb = await t.push(st("2", "1")); // 同 state = unchanged
     assert.equal(hb.unchanged, true);
     assert.equal(t.calls.length, n2 + 1, "unchanged 心跳補送 retry");
@@ -579,7 +587,7 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
     assert.ok(t.prof().retry.discord);
     // 6. LINE 重送沿用同一把 key；409 = 先前已收下
     t = setup({ channels: { line: LINE } }, (h, i) => i <= 2 ? [500, {}] : [409, { message: "The retry key is already accepted." }]);
-    await t.push(st("2", "1")); await t.push(st("2", "2"));
+    await t.push(st("2", "1")); t.retryDue(); await t.push(st("2", "2"));
     assert.equal(new Set(t.calls.map(c => c.id)).size, 1);
     assert.match(t.calls[0].id, /^[0-9a-f-]{36}$/);
     assert.equal(t.prof().channels.line.status.ok, true);

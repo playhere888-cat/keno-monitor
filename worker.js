@@ -595,6 +595,12 @@ export function announceHit(profile) {
            length: 0, last: "", period: "", text: ANNOUNCE.text };
 }
 
+// 通知補送退避（2026-12-25 修正補足）：失敗後 1→2→4→8→16 分鐘再補，
+// 上限 6 次/60 分鐘不變；退避期內 collector 推送不重打管道。
+export const RETRY_BACKOFF_MS = [60e3, 120e3, 240e3, 480e3, 960e3];
+export function retryNextAttemptAt(attempts, now = Date.now()) {
+  return now + RETRY_BACKOFF_MS[Math.min(attempts, RETRY_BACKOFF_MS.length - 1)];
+}
 async function dispatchProfile(env, key, state, today) {
   const profile = await store(env).get(key, "json");
   if (!profile) return { gone: true };
@@ -632,7 +638,8 @@ async function dispatchProfile(env, key, state, today) {
     const cfg = profile.channels?.[name] || {};
     if (!channelEnabled(name, cfg) || !channelConfigured(name, cfg)) continue;
     const stored = new Map((retry[name]?.hits || []).map(h => [h.key, h]));
-    const again = retryExpired(name) ? []
+    const backingOff = retry[name]?.nextAttemptAt && Date.now() < retry[name].nextAttemptAt;
+    const again = retryExpired(name) || backingOff ? []
       : (retry[name]?.keys || []).map(k => stored.get(k) || current.get(k)).filter(Boolean);
     const sentCh = new Set(profile.sentByChannel?.[name] || []);
     const pending = fresh.filter(h => !sentCh.has(h.key));
@@ -664,6 +671,11 @@ async function dispatchProfile(env, key, state, today) {
   live.sentByChannel = live.sentByChannel || {};
   live.deliveries = live.deliveries || [];
   delete live.retry;
+  for (const name of CHANNELS)  // 退避中未嘗試的補送原樣保留，不被本輪清掉
+    if (retry[name] && !retryExpired(name) && retry[name].nextAttemptAt &&
+        Date.now() < retry[name].nextAttemptAt &&
+        !jobs.some(j => j.name === name && j.again))
+      (live.retry = live.retry || {})[name] = retry[name];
   for (const { name, hits, id, again, res } of jobs) {
     const keys = hits.map(h => h.key);
     if (res.ok) live.sentByChannel[name] =
@@ -678,6 +690,8 @@ async function dispatchProfile(env, key, state, today) {
         hits: [...(other?.hits || []), ...hits.filter(h => !(other?.keys || []).includes(h.key))],
         attempts: again ? (prevRetry.attempts || 0) + 1 : (other?.attempts || 0),
         since: prevRetry.since || other?.since || Date.now(),
+        nextAttemptAt: retryNextAttemptAt(
+          again ? (prevRetry.attempts || 0) + 1 : (other?.attempts || 0)),
       };
     }
     if (name !== "inapp" && res.result !== "saved" && live.channels?.[name])
@@ -1089,21 +1103,50 @@ async function handleHealthCheck(env) {
                : "分析彙總尚未推送（統計/分析分頁顯示尚無資料）", !analysis);
   try {
     const meKeys = await getIndex(env, "idx:me", "me:");
-    let retryPending = 0, pushDevices = 0, failedExpired = 0;
+    let retryPending = 0, pushDevices = 0, failedExpired = 0, nextRetryAt = null;
     for (const k of meKeys) {
       const prof = await store(env).get(k, "json");
       if (!prof) continue;
       retryPending += Object.keys(prof.retry || {}).length;
+      for (const r of Object.values(prof.retry || {}))
+        if (r.nextAttemptAt && (!nextRetryAt || r.nextAttemptAt < nextRetryAt))
+          nextRetryAt = r.nextAttemptAt;
       pushDevices += (prof.pushSubs || []).length;
       failedExpired += (prof.deliveries || []).filter(d =>
         Object.values(d.results || {}).includes("failed_expired")).length;
     }
     add("dispatch", "推播派送/漏發偵測", retryPending === 0,
         `訂閱者 ${meKeys.length} 人、手機推播裝置 ${pushDevices} 台、` +
-        `待補送管道 ${retryPending} 個、補送逾期失敗 ${failedExpired} 筆`,
+        `待補送管道 ${retryPending} 個、補送逾期失敗 ${failedExpired} 筆` +
+        (nextRetryAt ? `、下次補送 ${new Date(nextRetryAt).toISOString()}` : "") +
+        `（退避 1→2→4→8→16 分鐘、上限 6 次/60 分鐘）`,
         retryPending > 0);
   } catch (e) {
     add("dispatch", "推播派送/漏發偵測", false, `讀取失敗：${String(e).slice(0, 80)}`, true);
+  }
+  // 各層最後成功/下次檢查（看門狗快照隨 collector 推送；空間心跳獨立存）
+  const wd = state?.watchdog;
+  if (wd?.layers) {
+    const parts = Object.values(wd.layers).map(l =>
+      `${l.label}：${l.state === "ok" ? "正常" : l.state === "stalled" ? "停擺" : "未知"}` +
+      `，最後成功 ${l.last_success_at || "—"}，下次檢查 ${l.next_check_at || "—"}`);
+    const stalled = Object.values(wd.layers).filter(l => l.state === "stalled");
+    add("watchdog", "看門狗各層心跳", stalled.length === 0,
+        parts.join("；") + (wd.collector_next_retry_at
+          ? `；collector 下次重試 ${wd.collector_next_retry_at}` : ""),
+        stalled.length > 0);
+  }
+  try {
+    const hb = await store(env).get("space:heartbeat", "json");
+    const ageSec = hb?.last_success_ts ? Math.round(Date.now() / 1000 - hb.last_success_ts) : null;
+    add("space-refresh", "空間刷新排程（2分）", ageSec !== null && ageSec <= 600,
+        ageSec === null ? "尚無心跳（空間刷新尚未回報）"
+          : `最後成功 ${new Date(hb.last_success_ts * 1000).toISOString()}（${ageSec} 秒前），` +
+            `下次預期 ${new Date((hb.last_success_ts + 120) * 1000).toISOString()}` +
+            (ageSec > 600 ? "，逾 10 分鐘未刷新，排程可能停擺" : ""),
+        true);
+  } catch (e) {
+    add("space-refresh", "空間刷新排程（2分）", false, `讀取失敗：${String(e).slice(0, 80)}`, true);
   }
   const counts = { pass: 0, warn: 0, fail: 0 };
   for (const c of checks) counts[c.status]++;
@@ -3337,6 +3380,18 @@ export default {
       return handleView(request, env);
     if (url.pathname === "/api/health-check" && request.method === "GET")
       return handleHealthCheck(env);
+    if (url.pathname === "/api/space-heartbeat" && request.method === "POST") {
+      // 空間 refreshDraws 成功後回報；只存時間戳，60 秒內重複不重寫省 D1 寫入
+      const prev = await store(env).get("space:heartbeat", "json");
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!prev?.last_success_ts || nowSec - prev.last_success_ts >= 60)
+        await store(env).put("space:heartbeat", JSON.stringify({ last_success_ts: nowSec }));
+      return Response.json({ ok: true, last_success_ts: nowSec });
+    }
+    if (url.pathname === "/api/space-heartbeat" && request.method === "GET") {
+      const hb = await store(env).get("space:heartbeat", "json");
+      return Response.json({ ok: true, last_success_ts: hb?.last_success_ts || null });
+    }
     if (url.pathname === "/manifest.webmanifest" && request.method === "GET")
       return Response.json({ name: "彩球監測通知站", short_name: "彩球監測",
         description: "16 種大小單雙 streak 監控與個人通知。18+ 統計娛樂，無正期望規律。",

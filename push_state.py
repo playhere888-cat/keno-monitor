@@ -259,7 +259,13 @@ def slim(s, rows_by_game=None, include_analysis=True):
             bt[n] = {m: {"triggers": (modes.get(m) or {}).get("triggers"),
                          "reversal_pct": (modes.get(m) or {}).get("reversal_pct")}
                      for m in ("same", "alt")}
+    try:
+        import watchdog as _wd
+        watchdog_snap = _wd.status_snapshot()
+    except Exception:
+        watchdog_snap = None
     out = {"updated_at": s.get("updated_at"), "periods": s.get("periods"),
+           "watchdog": watchdog_snap,
            "latest": s.get("latest"), "errors": s.get("errors"),
            "coverage": s.get("coverage"),
            "streams": streams, "backtest": bt, "v": 2}
@@ -333,6 +339,12 @@ def main():
     now_ts = time.time()
     unchanged = meta.get("fingerprint") == fingerprint
     heartbeat_due = now_ts - float(meta.get("last_push_ts") or 0) >= 300  # 5 分鐘心跳觸發 Worker 補送 retry
+    # 推送退避（2026-12-25）：失敗後指數退避 30s→60→120→240→480→600 上限，
+    # 退避期內沒變不推；資料有變且距上次嘗試 >=30 秒可提早試一次。
+    next_retry = float(meta.get("next_retry_ts") or 0)
+    if now_ts < next_retry and (unchanged or now_ts - float(meta.get("last_attempt_ts") or 0) < 30):
+        report({"public_push": "retry_wait", "next_retry_in_sec": round(next_retry - now_ts)})
+        return 0
     if unchanged and not heartbeat_due:
         report({"public_push": "skipped_unchanged"})
         return 0
@@ -351,34 +363,34 @@ def main():
             body_text = r.read().decode("utf-8", "replace")
             meta["fingerprint"] = fingerprint
             meta["last_push_ts"] = now_ts
+            meta["last_attempt_ts"] = now_ts
+            meta["fail_streak"] = 0
+            meta.pop("next_retry_ts", None)
             if include_analysis:
                 meta["last_analysis_ts"] = now_ts
             try:
                 meta_file.write_text(json.dumps(meta))
             except Exception:
                 pass
-            # 手機推播補送逾期失敗：自動記錄並回報彩球聊天室（chat-only outbox，去重）
-            try:
-                expired = int(json.loads(body_text).get("personal", {}).get("expired") or 0)
-                if expired > 0:
-                    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-                    import notify_outbox
-                    day = time.strftime("%Y%m%d", time.localtime(now_ts + 8 * 3600))
-                    notify_outbox.add("keno", [{
-                        "key": f"keno|incident|push-expired|{day}|{int(now_ts//3600)}",
-                        "stream": "incident", "mode": "漏發紀錄", "period": day,
-                        "channels": ["chat"],
-                        "text": f"⚠️ 漏發紀錄：手機推播補送逾期失敗 {expired} 筆（根源：管道暫時失敗逾60分鐘），已記錄"}])
-            except Exception:
-                pass
             report({"public_push": "ok", "bytes": len(payload),
                     "unchanged": unchanged, "analysis": include_analysis,
                     "body": body_text[:200]})
-    except urllib.error.HTTPError as e:
-        report({"public_push": f"http_{e.code}", "bytes": len(payload),
-                "body": e.read().decode("utf-8", "replace")[:200]})
     except Exception as e:
-        report({"public_push": f"error: {type(e).__name__}: {e}"})
+        streak = int(meta.get("fail_streak") or 0) + 1
+        meta["fail_streak"] = streak
+        meta["last_attempt_ts"] = now_ts
+        meta["next_retry_ts"] = now_ts + min(30 * 2 ** (streak - 1), 600)
+        try:
+            meta_file.write_text(json.dumps(meta))
+        except Exception:
+            pass
+        if isinstance(e, urllib.error.HTTPError):
+            report({"public_push": f"http_{e.code}", "bytes": len(payload),
+                    "fail_streak": streak, "next_retry_in_sec": round(meta["next_retry_ts"] - now_ts),
+                    "body": e.read().decode("utf-8", "replace")[:200]})
+        else:
+            report({"public_push": f"error: {type(e).__name__}: {e}",
+                    "fail_streak": streak, "next_retry_in_sec": round(meta["next_retry_ts"] - now_ts)})
     return 0
 
 if __name__ == "__main__":
