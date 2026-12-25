@@ -261,7 +261,7 @@ def slim(s, rows_by_game=None, include_analysis=True):
                      for m in ("same", "alt")}
     try:
         import watchdog as _wd
-        watchdog_snap = _wd.status_snapshot()
+        watchdog_snap = _wd.status_snapshot(fetch_space=True)
     except Exception:
         watchdog_snap = None
     out = {"updated_at": s.get("updated_at"), "periods": s.get("periods"),
