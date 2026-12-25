@@ -1,5 +1,7 @@
 # 彩球網頁版個人版（公開監控＋每人各自通知）
 
+> 改程式前先看 [`AGENTS.md`](AGENTS.md) 和 [`docs/SECURITY.md`](docs/SECURITY.md)，改完跑 `node tests/verify.mjs`。
+
 2026-12-23 使用者「一直錯誤」「改成網頁版 個人版」：Muse 空間協作者
 （楊楊樹）開通知設定一直 SpaceActionError，改走公開網頁，不需 Muse 帳號。
 2026-12-24 使用者定版統一公用版一套（不用專屬）：擁有者區塊/專屬派送已移除停用，
