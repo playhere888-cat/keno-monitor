@@ -1082,11 +1082,17 @@ async function handleHealthCheck(env) {
       const nowMin = nowTpe.getUTCHours() * 60 + nowTpe.getUTCMinutes();
       if (/^\d{10,}$/.test(String(l.time))) {  // 希臘 epoch ms
         staleMin = Math.round((Date.now() - Number(l.time)) / 60000);
+      } else if (gid === "slovakia" && /^\d{12}$/.test(String(l.period || ""))) {
+        // 斯洛伐克期號 YYYYMMDDHHMM 為中歐時間 (UTC+1)，time 欄已是台北
+        // HH:MM（期號 21:54 → time 04:54 次日）；用期號算跨日停更分鐘，
+        // 只看 HH:MM 會跨日少算、再 +4 小時更錯（2026-12-25 實查修正）。
+        const p = String(l.period);
+        const epoch = Date.UTC(+p.slice(0, 4), +p.slice(4, 6) - 1, +p.slice(6, 8),
+          +p.slice(8, 10) - 1, +p.slice(10, 12));
+        staleMin = Math.round((Date.now() - epoch) / 60000);
       } else if (/^\d{1,2}:\d{2}$/.test(String(l.time))) {
         const [hh, mm] = String(l.time).split(":").map(Number);
-        // 斯洛伐克 time 欄為 UTC+4，轉台北 +4 小時；其餘已是台北時間
-        let latestMin = hh * 60 + mm + (gid === "slovakia" ? 240 : 0);
-        latestMin %= 1440;
+        const latestMin = hh * 60 + mm;  // time 欄已是台北時間
         staleMin = nowMin - latestMin;
         if (staleMin < 0) staleMin += 1440;
       }
@@ -1742,8 +1748,8 @@ function latestOf(gid) {
   const l = (S?.latest || {})[gid];
   if (!l) return null;
   const numbers = l.numbers || [];
-  // 時間欄統一轉台北 HH:MM：希臘 epoch ms；斯洛伐克來源 UTC+4（台北 +4h）；
-  // Oregon/台灣來源即台北；加拿大無時間欄。
+  // 時間欄統一台北 HH:MM：希臘 epoch ms 轉台北；其餘（含斯洛伐克，
+  // 期號中歐 21:54 → time 04:54 次日）來源已是台北，不再加時差。
   let time = "";
   const raw = String(l.time || "");
   if (/^\\d{12,}$/.test(raw)) {
@@ -1751,8 +1757,7 @@ function latestOf(gid) {
       { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false });
   } else if (/^\\d{1,2}:\\d{2}$/.test(raw)) {
     const parts = raw.split(":").map(Number);
-    const adj = gid === "slovakia" ? (parts[0] + 4) % 24 : parts[0];
-    time = String(adj).padStart(2, "0") + ":" + String(parts[1]).padStart(2, "0");
+    time = String(parts[0]).padStart(2, "0") + ":" + String(parts[1]).padStart(2, "0");
   }
   return { period: l.period, time,
            numbers, sum: numbers.reduce((a, b) => a + b, 0), superNum: l.super ?? null };
@@ -1851,11 +1856,18 @@ function renderLive() {
     const sec = countdownSec(g);
     const nextClock = new Date(Date.now() + sec * 1000).toLocaleTimeString("zh-TW",
       { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false });
+    // 來源停更逾 30 分鐘不顯示假倒數，改標停更（斯洛伐克停開實例）
+    const lastMs = lastDrawMs(g);
+    const staleMin = lastMs === null ? null : Math.round((Date.now() - lastMs) / 60000);
+    const countdownLine = staleMin !== null && staleMin > 30
+      ? '<p class="small" style="color:var(--alert);margin:4px 0 0">來源停更約 ' + staleMin +
+        " 分鐘（可能停開或來源延遲，恢復後自動跟上）</p>"
+      : '<p class="small" style="margin:4px 0 0">下期開獎倒數（估算） <b style="font-size:14px;color:var(--text)" data-countdown="' +
+        g.id + '">' + fmtCountdown(sec) + "</b>（約 " + nextClock + "，每 " + g.intervalMin +
+        " 分鐘一期，到時自動刷新）</p>";
     return '<li style="font-size:14px"><div class="flex" style="align-items:baseline">' +
       '<span style="font-weight:700">' + esc(g.name) + "</span>" + line + "</div>" +
-      '<p class="small" style="margin:4px 0 0">下期開獎倒數（估算） <b style="font-size:14px;color:var(--text)" data-countdown="' +
-      g.id + '">' + fmtCountdown(sec) + "</b>（約 " + nextClock + "，每 " + g.intervalMin +
-      " 分鐘一期，到時自動刷新）</p>" +
+      countdownLine +
       (err ? '<p class="small" style="color:var(--alert);margin:4px 0 0">這次抓取失敗（' + esc(err) + "），顯示上次資料</p>" : "") +
       "</li>";
   }).join("") + '</ul><button type="button" class="btn" data-act="refresh" style="margin-top:12px">即時刷新</button>';

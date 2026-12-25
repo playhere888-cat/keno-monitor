@@ -282,6 +282,23 @@ try {
   const greeceCheck = health2.checks.find(c => c.id === "data-greece");
   assert.equal(greeceCheck.status, "warn", "停更彩種應 warn");
   assert.ok(greeceCheck.detail.includes("停更"), "停更分鐘數應揭露");
+  // 斯洛伐克跨日停更：期號中歐時間 2 天前，分鐘數不可只算當日時鐘
+  const skPeriod = (() => { const d = new Date(Date.now() - 2 * 86400e3 + 3600e3);
+    const p = n => String(n).padStart(2, "0");
+    return "" + d.getUTCFullYear() + p(d.getUTCMonth() + 1) + p(d.getUTCDate()) +
+      p(d.getUTCHours()) + p(d.getUTCMinutes()); })();
+  await worker.fetch(new Request("https://x/api/collector/state", {
+    method: "POST", headers: { Authorization: "Bearer " + COLLECTOR,
+      "Content-Type": "application/json" },
+    body: JSON.stringify({ ...gzState2, updated_at: new Date().toISOString(),
+      latest: { slovakia: { period: skPeriod, time: "04:54",
+        numbers: Array.from({ length: 20 }, (_, i) => i + 1), super: null } } }),
+  }), env);
+  const health3 = await (await worker.fetch(req("/api/health-check", "GET"), env)).json();
+  const skCheck = health3.checks.find(c => c.id === "data-slovakia");
+  assert.equal(skCheck.status, "warn", "斯洛伐克停更應 warn");
+  const skMin = Number((skCheck.detail.match(/停更約 (\d+) 分鐘/) || [])[1]);
+  assert.ok(skMin > 2800 && skMin < 2950, "跨日停更分鐘應約 2880，實得 " + skMin);
   // inapp 測試 + 紀錄
   const inappTest = await worker.fetch(req("/api/me/test", "POST", a.code,
     { channel: "inapp" }), env);
@@ -426,7 +443,7 @@ console.log("EXTRA TESTS PASS (threshold 3-12, strategy, inapp, gzip, health)");
   const page = await (await worker.fetch(req("/"), env)).text();
   assert.ok(page.includes("function scheduleRefresh()"), "倒數刷新排程存在");
   assert.ok(page.includes("visibilitychange"), "hidden 暫停/回前景刷新");
-  assert.ok(page.includes("parts[0] + 4"), "斯洛伐克時間 +4h 轉台北");
+  assert.ok(!page.includes("parts[0] + 4"), "斯洛伐克 time 已是台北，不可再 +4h");
   assert.ok(page.includes("開獎後即時刷新"), "頁首文案更新");
   const stRes = await worker.fetch(req("/api/state"), env);
   assert.equal(stRes.headers.get("Cache-Control"), "public, max-age=5",
