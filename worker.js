@@ -595,6 +595,12 @@ export function announceHit(profile) {
            length: 0, last: "", period: "", text: ANNOUNCE.text };
 }
 
+// 通知補送退避（2026-12-25 修正補足）：失敗後 1→2→4→8→16 分鐘再補，
+// 上限 6 次/60 分鐘不變；退避期內 collector 推送不重打管道。
+export const RETRY_BACKOFF_MS = [60e3, 120e3, 240e3, 480e3, 960e3];
+export function retryNextAttemptAt(attempts, now = Date.now()) {
+  return now + RETRY_BACKOFF_MS[Math.min(attempts, RETRY_BACKOFF_MS.length - 1)];
+}
 async function dispatchProfile(env, key, state, today) {
   const profile = await store(env).get(key, "json");
   if (!profile) return { gone: true };
@@ -632,7 +638,8 @@ async function dispatchProfile(env, key, state, today) {
     const cfg = profile.channels?.[name] || {};
     if (!channelEnabled(name, cfg) || !channelConfigured(name, cfg)) continue;
     const stored = new Map((retry[name]?.hits || []).map(h => [h.key, h]));
-    const again = retryExpired(name) ? []
+    const backingOff = retry[name]?.nextAttemptAt && Date.now() < retry[name].nextAttemptAt;
+    const again = retryExpired(name) || backingOff ? []
       : (retry[name]?.keys || []).map(k => stored.get(k) || current.get(k)).filter(Boolean);
     const sentCh = new Set(profile.sentByChannel?.[name] || []);
     const pending = fresh.filter(h => !sentCh.has(h.key));
@@ -664,6 +671,11 @@ async function dispatchProfile(env, key, state, today) {
   live.sentByChannel = live.sentByChannel || {};
   live.deliveries = live.deliveries || [];
   delete live.retry;
+  for (const name of CHANNELS)  // 退避中未嘗試的補送原樣保留，不被本輪清掉
+    if (retry[name] && !retryExpired(name) && retry[name].nextAttemptAt &&
+        Date.now() < retry[name].nextAttemptAt &&
+        !jobs.some(j => j.name === name && j.again))
+      (live.retry = live.retry || {})[name] = retry[name];
   for (const { name, hits, id, again, res } of jobs) {
     const keys = hits.map(h => h.key);
     if (res.ok) live.sentByChannel[name] =
@@ -678,6 +690,8 @@ async function dispatchProfile(env, key, state, today) {
         hits: [...(other?.hits || []), ...hits.filter(h => !(other?.keys || []).includes(h.key))],
         attempts: again ? (prevRetry.attempts || 0) + 1 : (other?.attempts || 0),
         since: prevRetry.since || other?.since || Date.now(),
+        nextAttemptAt: retryNextAttemptAt(
+          again ? (prevRetry.attempts || 0) + 1 : (other?.attempts || 0)),
       };
     }
     if (name !== "inapp" && res.result !== "saved" && live.channels?.[name])
@@ -1068,11 +1082,17 @@ async function handleHealthCheck(env) {
       const nowMin = nowTpe.getUTCHours() * 60 + nowTpe.getUTCMinutes();
       if (/^\d{10,}$/.test(String(l.time))) {  // 希臘 epoch ms
         staleMin = Math.round((Date.now() - Number(l.time)) / 60000);
+      } else if (gid === "slovakia" && /^\d{12}$/.test(String(l.period || ""))) {
+        // 斯洛伐克期號 YYYYMMDDHHMM 為中歐時間 (UTC+1)，time 欄已是台北
+        // HH:MM（期號 21:54 → time 04:54 次日）；用期號算跨日停更分鐘，
+        // 只看 HH:MM 會跨日少算、再 +4 小時更錯（2026-12-25 實查修正）。
+        const p = String(l.period);
+        const epoch = Date.UTC(+p.slice(0, 4), +p.slice(4, 6) - 1, +p.slice(6, 8),
+          +p.slice(8, 10) - 1, +p.slice(10, 12));
+        staleMin = Math.round((Date.now() - epoch) / 60000);
       } else if (/^\d{1,2}:\d{2}$/.test(String(l.time))) {
         const [hh, mm] = String(l.time).split(":").map(Number);
-        // 斯洛伐克 time 欄為 UTC+4，轉台北 +4 小時；其餘已是台北時間
-        let latestMin = hh * 60 + mm + (gid === "slovakia" ? 240 : 0);
-        latestMin %= 1440;
+        const latestMin = hh * 60 + mm;  // time 欄已是台北時間
         staleMin = nowMin - latestMin;
         if (staleMin < 0) staleMin += 1440;
       }
@@ -1089,21 +1109,50 @@ async function handleHealthCheck(env) {
                : "分析彙總尚未推送（統計/分析分頁顯示尚無資料）", !analysis);
   try {
     const meKeys = await getIndex(env, "idx:me", "me:");
-    let retryPending = 0, pushDevices = 0, failedExpired = 0;
+    let retryPending = 0, pushDevices = 0, failedExpired = 0, nextRetryAt = null;
     for (const k of meKeys) {
       const prof = await store(env).get(k, "json");
       if (!prof) continue;
       retryPending += Object.keys(prof.retry || {}).length;
+      for (const r of Object.values(prof.retry || {}))
+        if (r.nextAttemptAt && (!nextRetryAt || r.nextAttemptAt < nextRetryAt))
+          nextRetryAt = r.nextAttemptAt;
       pushDevices += (prof.pushSubs || []).length;
       failedExpired += (prof.deliveries || []).filter(d =>
         Object.values(d.results || {}).includes("failed_expired")).length;
     }
     add("dispatch", "推播派送/漏發偵測", retryPending === 0,
         `訂閱者 ${meKeys.length} 人、手機推播裝置 ${pushDevices} 台、` +
-        `待補送管道 ${retryPending} 個、補送逾期失敗 ${failedExpired} 筆`,
+        `待補送管道 ${retryPending} 個、補送逾期失敗 ${failedExpired} 筆` +
+        (nextRetryAt ? `、下次補送 ${new Date(nextRetryAt).toISOString()}` : "") +
+        `（退避 1→2→4→8→16 分鐘、上限 6 次/60 分鐘）`,
         retryPending > 0);
   } catch (e) {
     add("dispatch", "推播派送/漏發偵測", false, `讀取失敗：${String(e).slice(0, 80)}`, true);
+  }
+  // 各層最後成功/下次檢查（看門狗快照隨 collector 推送；空間心跳獨立存）
+  const wd = state?.watchdog;
+  if (wd?.layers) {
+    const parts = Object.values(wd.layers).map(l =>
+      `${l.label}：${l.state === "ok" ? "正常" : l.state === "stalled" ? "停擺" : "未知"}` +
+      `，最後成功 ${l.last_success_at || "—"}，下次檢查 ${l.next_check_at || "—"}`);
+    const stalled = Object.values(wd.layers).filter(l => l.state === "stalled");
+    add("watchdog", "看門狗各層心跳", stalled.length === 0,
+        parts.join("；") + (wd.collector_next_retry_at
+          ? `；collector 下次重試 ${wd.collector_next_retry_at}` : ""),
+        stalled.length > 0);
+  }
+  try {
+    const hb = await store(env).get("space:heartbeat", "json");
+    const ageSec = hb?.last_success_ts ? Math.round(Date.now() / 1000 - hb.last_success_ts) : null;
+    add("space-refresh", "空間刷新排程（2分）", ageSec !== null && ageSec <= 600,
+        ageSec === null ? "尚無心跳（空間刷新尚未回報）"
+          : `最後成功 ${new Date(hb.last_success_ts * 1000).toISOString()}（${ageSec} 秒前），` +
+            `下次預期 ${new Date((hb.last_success_ts + 120) * 1000).toISOString()}` +
+            (ageSec > 600 ? "，逾 10 分鐘未刷新，排程可能停擺" : ""),
+        true);
+  } catch (e) {
+    add("space-refresh", "空間刷新排程（2分）", false, `讀取失敗：${String(e).slice(0, 80)}`, true);
   }
   const counts = { pass: 0, warn: 0, fail: 0 };
   for (const c of checks) counts[c.status]++;
@@ -1699,8 +1748,8 @@ function latestOf(gid) {
   const l = (S?.latest || {})[gid];
   if (!l) return null;
   const numbers = l.numbers || [];
-  // 時間欄統一轉台北 HH:MM：希臘 epoch ms；斯洛伐克來源 UTC+4（台北 +4h）；
-  // Oregon/台灣來源即台北；加拿大無時間欄。
+  // 時間欄統一台北 HH:MM：希臘 epoch ms 轉台北；其餘（含斯洛伐克，
+  // 期號中歐 21:54 → time 04:54 次日）來源已是台北，不再加時差。
   let time = "";
   const raw = String(l.time || "");
   if (/^\\d{12,}$/.test(raw)) {
@@ -1708,8 +1757,7 @@ function latestOf(gid) {
       { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false });
   } else if (/^\\d{1,2}:\\d{2}$/.test(raw)) {
     const parts = raw.split(":").map(Number);
-    const adj = gid === "slovakia" ? (parts[0] + 4) % 24 : parts[0];
-    time = String(adj).padStart(2, "0") + ":" + String(parts[1]).padStart(2, "0");
+    time = String(parts[0]).padStart(2, "0") + ":" + String(parts[1]).padStart(2, "0");
   }
   return { period: l.period, time,
            numbers, sum: numbers.reduce((a, b) => a + b, 0), superNum: l.super ?? null };
@@ -1808,11 +1856,18 @@ function renderLive() {
     const sec = countdownSec(g);
     const nextClock = new Date(Date.now() + sec * 1000).toLocaleTimeString("zh-TW",
       { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false });
+    // 來源停更逾 30 分鐘不顯示假倒數，改標停更（斯洛伐克停開實例）
+    const lastMs = lastDrawMs(g);
+    const staleMin = lastMs === null ? null : Math.round((Date.now() - lastMs) / 60000);
+    const countdownLine = staleMin !== null && staleMin > 30
+      ? '<p class="small" style="color:var(--alert);margin:4px 0 0">來源停更約 ' + staleMin +
+        " 分鐘（可能停開或來源延遲，恢復後自動跟上）</p>"
+      : '<p class="small" style="margin:4px 0 0">下期開獎倒數（估算） <b style="font-size:14px;color:var(--text)" data-countdown="' +
+        g.id + '">' + fmtCountdown(sec) + "</b>（約 " + nextClock + "，每 " + g.intervalMin +
+        " 分鐘一期，到時自動刷新）</p>";
     return '<li style="font-size:14px"><div class="flex" style="align-items:baseline">' +
       '<span style="font-weight:700">' + esc(g.name) + "</span>" + line + "</div>" +
-      '<p class="small" style="margin:4px 0 0">下期開獎倒數（估算） <b style="font-size:14px;color:var(--text)" data-countdown="' +
-      g.id + '">' + fmtCountdown(sec) + "</b>（約 " + nextClock + "，每 " + g.intervalMin +
-      " 分鐘一期，到時自動刷新）</p>" +
+      countdownLine +
       (err ? '<p class="small" style="color:var(--alert);margin:4px 0 0">這次抓取失敗（' + esc(err) + "），顯示上次資料</p>" : "") +
       "</li>";
   }).join("") + '</ul><button type="button" class="btn" data-act="refresh" style="margin-top:12px">即時刷新</button>';
@@ -3337,6 +3392,18 @@ export default {
       return handleView(request, env);
     if (url.pathname === "/api/health-check" && request.method === "GET")
       return handleHealthCheck(env);
+    if (url.pathname === "/api/space-heartbeat" && request.method === "POST") {
+      // 空間 refreshDraws 成功後回報；只存時間戳，60 秒內重複不重寫省 D1 寫入
+      const prev = await store(env).get("space:heartbeat", "json");
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!prev?.last_success_ts || nowSec - prev.last_success_ts >= 60)
+        await store(env).put("space:heartbeat", JSON.stringify({ last_success_ts: nowSec }));
+      return Response.json({ ok: true, last_success_ts: nowSec });
+    }
+    if (url.pathname === "/api/space-heartbeat" && request.method === "GET") {
+      const hb = await store(env).get("space:heartbeat", "json");
+      return Response.json({ ok: true, last_success_ts: hb?.last_success_ts || null });
+    }
     if (url.pathname === "/manifest.webmanifest" && request.method === "GET")
       return Response.json({ name: "彩球監測通知站", short_name: "彩球監測",
         description: "16 種大小單雙 streak 監控與個人通知。18+ 統計娛樂，無正期望規律。",
