@@ -58,9 +58,11 @@ function makeState() {
       stats_month: winStat(900, kind[0], kind[1]) };
   });
   const nums = Array.from({ length: 20 }, (_, i) => i * 4 + 1);
+  // 來源停更逾 30 分鐘頁面會改顯示「停更」，假資料的開獎時間要用現在（台北），倒數才會出現
+  const nowTaipei = new Date(Date.now() + 8 * 3600e3).toISOString().slice(11, 16);
   const latest = {}; const periods = {}; const coverage = {};
   for (const g of ["oregon", "taiwan", "greece", "canada_w", "slovakia"]) {
-    latest[g] = { time: "22:56", period: "123456", numbers: nums, super: 41 };
+    latest[g] = { time: nowTaipei, period: "123456", numbers: nums, super: 41 };
     periods[g] = "123456";
     coverage[g] = { history_n: 5000, approx_days: 20.5, week_target: 2000,
                     month_target: 8000, half_target: 50000 };
