@@ -44,6 +44,12 @@ const OPPOSITE = { "大": "小", "小": "大", "單": "雙", "雙": "單" };
 // key-value 形式存原 KV 資料（state/analysis/訂閱者/推播/VAPID 全同格式），
 // 讀不到 D1 時回退讀 KV 並回填，舊訂閱者零遷移遺失；delete 寫墓碑防 KV 復活。
 let d1Ready = null;
+// KV 節流（2026-12-26 KV 50% 警告）：D1 上線後 KV 只剩舊資料遷移備援。
+// 新 key（views/viewed/space 等）從未寫過 KV，D1 miss 不回退；舊 key miss
+// 記負快取 6 小時，同 isolate 不重複打 KV read；list 只在 D1 全空（種子化）
+// 時才打 KV list（免費 list 1,000/日），避免每次 list 都燒額度。
+const KV_LEGACY = /^(me:|sub:|idx:|state$|analysis$|vapid|collector)/;
+const kvMissCache = new Map();
 function store(env) {
   if (!env.DB) return env.KV;
   const db = env.DB;
@@ -60,8 +66,9 @@ function store(env) {
         if (row.exp && row.exp * 1000 < Date.now()) return null;
         return parse(row.v, type);
       }
-      if (env.KV) {
+      if (env.KV && KV_LEGACY.test(key) && (kvMissCache.get(key) || 0) < Date.now()) {
         const raw = await env.KV.get(key);
+        if (raw == null) kvMissCache.set(key, Date.now() + 6 * 3600e3);
         if (raw != null) {
           await db.prepare("INSERT OR IGNORE INTO kv_store (k, v, exp) VALUES (?, ?, NULL)")
             .bind(key, raw).run();
@@ -89,7 +96,7 @@ function store(env) {
       const now = Math.floor(Date.now() / 1000);
       const names = new Set(results.filter(r => r.exp !== -1 && !(r.exp && r.exp < now)).map(r => r.k));
       const tomb = new Set(results.filter(r => r.exp === -1).map(r => r.k));
-      if (env.KV) {
+      if (env.KV && names.size === 0 && tomb.size === 0) {
         const kvList = await env.KV.list({ prefix });
         for (const { name } of kvList.keys) {
           if (names.has(name) || tomb.has(name)) continue;
