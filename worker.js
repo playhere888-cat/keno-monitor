@@ -77,6 +77,15 @@ function store(env) {
         "ON CONFLICT(k) DO UPDATE SET v = excluded.v, exp = excluded.exp")
         .bind(key, String(value), exp).run();
     },
+    // 計數器加一。加一和上限在同一句完成，同時來很多個請求也不會少算或超過；到上限回 null 且不寫入
+    async bump(key, { expirationTtl, cap = Number.MAX_SAFE_INTEGER } = {}) {
+      await ready();
+      const exp = expirationTtl ? Math.floor(Date.now() / 1000) + expirationTtl : null;
+      const row = await db.prepare("INSERT INTO kv_store (k, v, exp) VALUES (?, '1', ?) " +
+        "ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(kv_store.v AS INTEGER) + 1 AS TEXT), exp = excluded.exp " +
+        "WHERE CAST(kv_store.v AS INTEGER) < ? RETURNING v").bind(key, exp, cap).first();
+      return row ? Number(row.v) : null;
+    },
     async delete(key) {
       await ready();
       await db.prepare("INSERT INTO kv_store (k, v, exp) VALUES (?, '', -1) " +
@@ -747,6 +756,16 @@ async function dispatchPersonal(env, state) {
 // 定義：今日瀏覽人數＝台北日期內不重複裝置數；累計瀏覽人數＝不重複裝置總數。
 // 前端隨機裝置碼只送 SHA-256 雜湊後存去重標記，不存 IP/UA/個資；
 // 計數器只存總數。網頁版與空間版共用同一池（CORS 開放此端點）。
+// 每天最多記 VIEW_DAILY_CAP 台新裝置（每台約寫 4～6 列），之後只讀不寫，
+// 資料庫每日免費寫入額度才會留給開獎資料和通知。人數停在上限，隔天重算。
+export const VIEW_DAILY_CAP = 2000;
+async function bumpCounter(env, key, current, opts = {}) {
+  const s = store(env);
+  if (s.bump) return s.bump(key, opts);
+  if (opts.cap && current >= opts.cap) return null; // 沒有 D1 時退回讀後寫
+  await s.put(key, String(current + 1), opts.expirationTtl ? { expirationTtl: opts.expirationTtl } : {});
+  return current + 1;
+}
 const VIEW_CORS = { "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type" };
@@ -768,19 +787,17 @@ export async function handleView(request, env) {
   const [seenDay, seenEver] = await Promise.all([
     store(env).get(dayMark), store(env).get(everMark)]);
   const counts = await readCounts();
-  if (!seenDay) {
-    counts.today += 1;
-    await Promise.all([
-      store(env).put(dayMark, "1", { expirationTtl: 172800 }),
-      store(env).put("views:day:" + today, String(counts.today), { expirationTtl: 172800 }),
-    ]);
-  }
-  if (!seenEver) {
-    counts.total += 1;
-    await Promise.all([
-      store(env).put(everMark, "1"),
-      store(env).put("views:total", String(counts.total)),
-    ]);
+  if (!seenDay && counts.today < VIEW_DAILY_CAP) {
+    const todayN = await bumpCounter(env, "views:day:" + today, counts.today,
+      { expirationTtl: 172800, cap: VIEW_DAILY_CAP });
+    if (todayN != null) {
+      counts.today = todayN;
+      await store(env).put(dayMark, "1", { expirationTtl: 172800 });
+      if (!seenEver) {
+        await store(env).put(everMark, "1");
+        counts.total = await bumpCounter(env, "views:total", counts.total);
+      }
+    }
   }
   return Response.json({ ok: true, ...counts }, { headers: VIEW_CORS });
 }
@@ -904,8 +921,9 @@ async function dispatchTelegram(env, state, prev) {
 }
 
 async function handleTelegram(request, env) {
-  if (env.TG_WEBHOOK_SECRET &&
-      request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TG_WEBHOOK_SECRET)
+  // 沒設定 TG_WEBHOOK_SECRET 就一律不收
+  if (!env.TG_WEBHOOK_SECRET ||
+      !timingSafeEqual(request.headers.get("X-Telegram-Bot-Api-Secret-Token"), env.TG_WEBHOOK_SECRET))
     return new Response("unauthorized", { status: 401 });
   const update = await request.json().catch(() => null);
   const msg = update?.message;
@@ -3462,7 +3480,7 @@ export default {
     }
     if (url.pathname === "/tg/webhook" && request.method === "POST") return handleTelegram(request, env);
     if (url.pathname.startsWith("/api/me")) return handlePersonal(request, env, url);
-    if (url.pathname === "/health") return Response.json({ ok: true, bot_configured: !!env.TG_BOT_TOKEN, storage: env.DB ? "d1" : "kv" });
+    if (url.pathname === "/health") return Response.json({ ok: true, bot_configured: !!(env.TG_BOT_TOKEN && env.TG_WEBHOOK_SECRET), storage: env.DB ? "d1" : "kv" });
     return new Response("not found", { status: 404 });
   },
 };

@@ -688,3 +688,45 @@ console.log("formatHits concise PASS");
   assert.equal(bad.status, 400);
   console.log("ANNOUNCE+VIEW TESTS PASS");
 }
+
+// 瀏覽人數每日上限、Telegram 入口要密鑰（2026-12-26），用真的 SQLite 模擬 D1
+{
+  const { handleView, VIEW_DAILY_CAP, _storeForTest, default: worker } = await import("../worker.js?limits");
+  const { DatabaseSync } = await import("node:sqlite");
+  const sql = new DatabaseSync(":memory:");
+  let writes = 0;
+  const prepare = (q, args = []) => ({
+    bind: (...a) => prepare(q, a),
+    first: async () => { const x = sql.prepare(q).all(...args)[0] ?? null; if (x && /^INSERT/.test(q)) writes++; return x; },
+    all: async () => ({ results: sql.prepare(q).all(...args) }),
+    run: async () => { if (/^INSERT/.test(q)) writes++; return sql.prepare(q).run(...args); },
+  });
+  const env = { DB: { prepare } };
+  const view = vid => handleView(new Request("https://x/api/view", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vid }) }), env).then(r => r.json());
+  assert.deepEqual([(await view("device-0000")).today, (await view("device-0000")).total], [1, 1]);
+  await Promise.all(Array.from({ length: 50 }, (_, i) => view("burst-dev-" + i)));
+  assert.equal((await view("device-0000")).today, 51, "同時開也不會少算");
+  const { date } = await view("device-0000");
+  await _storeForTest(env).put("views:day:" + date, String(VIEW_DAILY_CAP - 5), { expirationTtl: 172800 });
+  const total = (await view("device-0000")).total;
+  await Promise.all(Array.from({ length: 40 }, (_, i) => view("over-cap-" + i)));
+  const end = await view("device-0000");
+  assert.deepEqual([end.today, end.total], [VIEW_DAILY_CAP, total + 5], "同時湧入也停在上限");
+  writes = 0;
+  for (let i = 0; i < 100; i++) assert.equal((await view("later-dev-" + i)).ok, true);
+  assert.equal(writes, 0, "到上限後只讀不寫");
+
+  const tg = (secret, e) => worker.fetch(new Request("https://x/tg/webhook", { method: "POST",
+    headers: { "Content-Type": "application/json", ...(secret ? { "X-Telegram-Bot-Api-Secret-Token": secret } : {}) },
+    body: JSON.stringify({ message: { chat: { id: 1 }, text: "/unknown" } }) }), { ...env, ...e }).then(r => r.status);
+  const f = globalThis.fetch; globalThis.fetch = async () => new Response('{"ok":true}');
+  try {
+    assert.equal(await tg(null, {}), 401);
+    assert.equal(await tg("anything", { TG_BOT_TOKEN: "t" }), 401, "沒設密鑰一律拒收");
+    assert.equal(await tg(null, { TG_BOT_TOKEN: "t", TG_WEBHOOK_SECRET: "s1" }), 401);
+    assert.equal(await tg("s2", { TG_BOT_TOKEN: "t", TG_WEBHOOK_SECRET: "s1" }), 401);
+    assert.equal(await tg("s1", { TG_BOT_TOKEN: "t", TG_WEBHOOK_SECRET: "s1" }), 200);
+  } finally { globalThis.fetch = f; }
+  console.log("VIEW CAP + TG SECRET TESTS PASS");
+}
