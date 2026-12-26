@@ -44,7 +44,9 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
    SHA-256 hash，auth 只比 KV hash（env COLLECTOR_TOKEN 已移除不用，
    後台舊 secret 不一致也不影響）。本機 claim_collector.py 產生 token
    存 notify_secrets.env（chmod 600）並認領，認領後 CLAIM_OPEN 推 0
-   關閉窗口。TG_BOT_TOKEN／TG_WEBHOOK_SECRET／TG_BOT_USERNAME 選填。
+   關閉窗口。TG_BOT_TOKEN／TG_WEBHOOK_SECRET／TG_BOT_USERNAME 選填；
+   要開共用 Telegram 機器人時，TG_WEBHOOK_SECRET 必填，沒填就不收任何訊息
+   （只存 Cloudflare secret，向 Telegram 註冊 webhook 時帶同一組）。
 5. 把 workers.dev 網址告訴大拇哥：大拇哥填本機 PUBLIC_WORKER_URL，
    hook 每 2 分鐘自動推送，公開頁即有即時資料；再實測建立個人設定＋
    測試通知送達後，才算上線。
@@ -56,7 +58,7 @@ monitor.py（單一真相來源，每2分鐘）→ push_state.py 瘦身狀態(~7
 
 ## 量體控制
 門檻 3–12、每日上限預設 50（可調 1–200）、同 IP 每日建個人設定上限 5、
-測試通知 30 秒一次、只存個人碼雜湊＋設定＋本人填的管道憑證。
+測試通知 30 秒一次、瀏覽人數每天最多記 2,000 台新裝置（之後只讀不寫）、只存個人碼雜湊＋設定＋本人填的管道憑證。
 
 ## 2026-12-23 22:37 更新：畫面改與空間版一致＋推送卡點
 - 使用者「網頁跟空間做的不一樣。要一樣的」：網頁版已改深色底、頁首說明＋
